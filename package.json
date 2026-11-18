@@ -1,0 +1,34 @@
+{
+  "name": "cortex-cli",
+  "version": "1.0.0",
+  "description": "Zero-dependency autonomous terminal AI engineering assistant",
+  "main": "cli.js",
+  "scripts": {
+    "start": "node cli.js",
+    "cortex": "node cli.js",
+    "cli": "node cli.js",
+    "doctor": "node cli.js --doctor"
+  },
+  "bin": {
+    "cortex": "./cli.js",
+    "cortex-cli": "./cli.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Deep-0210/cortex-cli.git"
+  },
+  "keywords": [
+    "cortex",
+    "cortex-cli",
+    "ai-agent",
+    "cli",
+    "terminal-ui",
+    "tool-calling",
+    "autonomous-agent",
+    "nodejs",
+    "freellmapi",
+    "openai"
+  ],
+  "author": "Deep",
+  "license": "MIT"
+}
