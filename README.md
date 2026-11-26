@@ -12,7 +12,7 @@
 
 - **⚡ Zero External Dependencies**: Built entirely with native Node.js core modules (`http`, `https`, `readline`, `child_process`, `fs`). No `npm install` needed for core CLI!
 - **🚀 First-Time Project Onboarding**: Interactive wizard checks your Node runtime, shell, and API credentials, prompts for your target project folder (with smart project detection), and sets up your workspace.
-- **📄 Deep Codebase Scanner & `information.md` Context**: Recursively inspects project files, dependencies, routes, and UI components to generate a structured `information.md` guide that is automatically embedded into turn 1 of every new session.
+- **📄 Codebase Scanner & `information.md` Context**: Inspects project files, dependencies, routes, and UI components to generate an `information.md` guide used when no `cortex.md` exists.
 - **🎨 Warm Terracotta TUI**: Elegant engineering terminal UI featuring warm terracotta styling, rounded cards, real-time response streaming, and side-by-side visual diffs.
 - **🔄 Session Persistence & Continuity**: Automatically preserves conversation history across exits. Resume your last session on startup, name/rename sessions, and switch between past conversations anytime.
 - **🛡️ 100 Autonomous Tool Turns**: High safe default of 100 tool iterations per prompt with interactive continuation prompts and graceful synthesis passes—no premature cutoffs!
@@ -26,9 +26,9 @@
   - `run_command`: Execute shell/terminal commands directly.
   - `delete_file`: Remove temporary files or directories safely.
 - **🧠 Collapsible Thinking / Reasoning Traces**: Real-time duration timer and collapsible reasoning traces for chain-of-thought models.
-- **📁 Deep Project Memory (`cortex.md` & `information.md`)**: Detailed architecture, routes, components, and engineering guidelines are loaded from `cortex.md` as default memory on every session. Run `/init` (or `/in`) to analyze workspace and create `cortex.md`, or `/memory` to view active memory.
+- **📁 Project Memory (`cortex.md` & `information.md`)**: `/init` creates an evidence-based `cortex.md` from inspected project files. `/memory` displays the active guide.
 - **📝 Multi-Line & Clipboard Paste Buffering**: Triple quotes (`"""`), `/multiline` mode, trailing backslash (`\`), non-blocking clipboard paste buffering (allows typing additional instructions before submitting), and seamless `Ctrl+W` word deletion.
-- **🔁 10-Attempt Connection Resilience & Auto-Failover**: Resilient progressive retry backoff for network drops and 5xx/429 errors, automatic model routing failover, and conversation history preservation.
+- **🔁 Connection Retries**: Retries transient network and API failures within a configurable timeout.
 
 ---
 
@@ -123,6 +123,8 @@ Execute a task directly from the command line:
 node cli.js "Create a basic Express server in server.js and install express"
 ```
 
+For unattended tasks that need to edit files or run commands, pass `--auto-approve` explicitly. Without a terminal, Cortex declines tool actions that require confirmation.
+
 ### Single-Shot Task with Previous Session Context
 ```bash
 node cli.js --portfolio-auth "Now add unit tests for the auth functions"
@@ -147,6 +149,7 @@ node cli.js --doctor
 | `--resume` | `-r`, `--continue` | Resume the latest conversation session immediately | Prompted if recent |
 | `--new` | | Force starting a clean session without asking | None |
 | `--init-project` | `--setup` | Run project setup wizard & environment check | None |
+| `--init [--force]` | `--in` | Inspect the selected project and create `cortex.md` | Preserve existing guide |
 | `--scan` | | Deeply inspect project files, update `information.md` & exit | None |
 | `--info` | | Display current project context & architecture summary | None |
 | `--max-turns <n>` | `-m <n>` | Max autonomous tool iterations per prompt | `100` |
@@ -154,8 +157,8 @@ node cli.js --doctor
 | `--effort <level>` | | Reasoning effort (`high`, `medium`, `low`, `none`, `off`) | `high` |
 | `--dir <path>` | | Set target project working directory | Saved project or cwd |
 | `--url <endpoint>` | | Custom base URL for LLM endpoint | `http://localhost:3001/v1` |
-| `--confirm` | `-c` | Require manual user approval before running tools | Off (`auto-approve`) |
-| `--auto-approve` | `-y` | Automatically execute tools without asking | On |
+| `--confirm` | `-c` | Require approval for file changes, shell commands, and sensitive reads | On (default) |
+| `--auto-approve` | `-y` | Automatically execute tools without asking | Off |
 | `--doctor` | | Run system and API connectivity diagnostics | None |
 | `--help` | `-h` | Display help screen with all flags and commands | None |
 
@@ -175,13 +178,13 @@ While running in CLI mode, access built-in control commands:
 | `/new` | Start a fresh conversation session (current session is saved) |
 | `/save [name]` | Save or rename the active session |
 | `/turns [n]` | View or set tool iteration limit per prompt (default: 100) |
-| `/scan` | Deeply inspect project files, update `information.md`, and reload context |
+| `/scan` | Rebuild `information.md` from inspected files and keep the active conversation |
 | `/info` | View foundational project context loaded from `information.md` |
 | `/project` | Re-run project setup wizard and switch target project folder |
-| `/init`, `/in` | Automatically analyze workspace and generate an in-detail `cortex.md` |
+| `/init`, `/in` `[path] [--force]` | Inspect a project and create `cortex.md`; `--force` replaces an existing guide |
 | `/memory` | Inspect currently loaded project guidelines and memory from `cortex.md` |
 | `/compact` | Compact conversation history to optimize token usage |
-| `/tokens` | Display token consumption statistics and session info |
+| `/tokens` | Show estimated context size and token counts when the provider reports them |
 | `/model [name]` | Change active LLM model dynamically |
 | `/effort <level>` | Adjust reasoning effort level (`high`, `medium`, `low`, `off`) |
 | `/permissions` | Switch tool confirmation mode (`auto-approve` vs `confirm`) |
@@ -214,7 +217,9 @@ Multi-line mode and interactive terminal controls are **active by default**:
 
 ## 📁 Project Memory (`cortex.md`)
 
-When initialized in a project directory via `/init` (or `/in`), Cortex CLI analyzes the workspace and creates an in-detail `cortex.md` file. It automatically scans and loads this file on startup as default memory for every session to enforce project-specific architecture, routes, components, dependencies, test commands, and styling conventions. Use `/memory` anytime to view active guidelines.
+Run `/init` (or `/in`) to inspect the current project, or `/init "<path>"` to inspect another project. The generated `cortex.md` cites project files for the detected stack, package scripts, routes, local imports, and conventions. Use `/init --force` to replace an existing guide, or `node cli.js --dir "<path>" --init --force` from a shell. The scan runs locally and reports its coverage limits.
+
+`/scan` uses the same analyzer to write `information.md`, which you can read with `/info`. When `cortex.md` exists, it supplies the assistant's project context. Use `/memory` to view it.
 
 ---
 

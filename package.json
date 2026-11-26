@@ -3,11 +3,21 @@
   "version": "1.0.0",
   "description": "Zero-dependency autonomous terminal AI engineering assistant",
   "main": "cli.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "cli.js",
+    "project-init.js",
+    "CLI_GUIDE.md",
+    ".env.example"
+  ],
   "scripts": {
     "start": "node cli.js",
     "cortex": "node cli.js",
     "cli": "node cli.js",
-    "doctor": "node cli.js --doctor"
+    "doctor": "node cli.js --doctor",
+    "test": "node --test"
   },
   "bin": {
     "cortex": "./cli.js",

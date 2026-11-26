@@ -61,7 +61,7 @@ MAX_RETRIES=10
 How does Cortex CLI determine which project you want to work on?
 1. **CLI Flag (`--dir <path>`)**: Explicit target directory passed at runtime (highest priority).
 2. **Environment Variable / `.env` (`WORKING_DIR` or `PROJECT_DIR`)**: Configured path in `.env`.
-3. **Saved Configuration (`setup.json`)**: Previously selected project directory saved in `.config/setup.json` or `.session/setup.json`.
+3. **Saved Configuration (`setup.json`)**: The selected project is saved in the user's Cortex configuration directory under `%APPDATA%` on Windows or `$XDG_CONFIG_HOME` on macOS and Linux. The default on macOS and Linux is `~/.config`.
 4. **Interactive Setup Wizard**: If running interactively for the first time without `.env` or saved config, the CLI checks `process.cwd()` for project directories containing `package.json` or `.git` (e.g., `./portfolio`) and prompts you to select one.
 5. **Fallback**: Defaults to current working directory (`process.cwd()`).
 
@@ -115,7 +115,7 @@ Step 3: Deep Project File Inspection & Knowledge Base
 2. **Project Folder Selection**: Lets you pick any local project folder (or detects subprojects like Next.js, Express, React, etc.). The choice is saved into `.session/setup.json` inside your working project.
 3. **Deep Codebase Inspection**: A recursive file walker inspects all configuration files (`package.json`, `tsconfig.json`, `next.config.*`), maps out all application routes and API endpoints, inspects UI components, and calculates codebase metrics—while cleanly ignoring `node_modules`, `.git`, `.next`, lockfiles, and binaries.
 4. **`information.md` Generation**: Synthesizes a structured architectural guide inside your project root.
-5. **Initial AI Context Foundation**: The contents of `information.md` are automatically embedded into the initial system prompt for all new sessions (`/new`, `--new`, or fresh start). Cortex immediately knows your stack, routes, and components before your first prompt!
+5. **Initial AI Context Foundation**: The contents of `information.md` are used as initial context when no `cortex.md` guide exists.
 
 > 💡 **Re-running Setup**: You can re-run this setup anytime with `node cli.js --init-project` or with the in-session `/project` command.
 
@@ -132,7 +132,7 @@ node cli.js
 When Cortex CLI starts, it presents a startup banner with your **currently working project name**, directory, git branch, model, and memory status:
 ```text
 ╭──────────────────────────────────────────────────────────────────────────╮
-│  ● Cortex CLI (v2.5 Autonomous Engineering Agent)                        │
+│  ● Cortex CLI (v1.0.0)                                                   │
 │  Project: cortex-cli                                                     │
 │  Dir: cortex-cli  |  Git: main  |  Approvals: confirm         │
 │  Model: gpt-oss-120b  |  Effort: high  |  Max Turns: 100                 │
@@ -232,6 +232,7 @@ node cli.js --doctor
 | `--resume` | `-r`, `--continue` | Immediately resumes the latest conversation session | Prompted if recent |
 | `--new` | | Force a clean, fresh session without asking to resume | None |
 | `--init-project` | `--setup` | Run project setup wizard & environment check | None |
+| `--init [--force]` | `--in` | Inspect the selected project and create `cortex.md` | Preserve existing guide |
 | `--scan` | | Deeply inspect project files, update `information.md` & exit | None |
 | `--info` | | Display current project context & architecture summary | None |
 | `--model <name>` | | Specify the LLM model (e.g. `auto`, `gpt-oss-120b`, `gpt-4o`) | `.env` or `auto` |
@@ -239,8 +240,8 @@ node cli.js --doctor
 | `--max-turns <n>` | `-m <n>` | Maximum tool execution turns allowed per prompt | `100` |
 | `--dir <path>` | | Set the target project directory | Saved project or cwd |
 | `--url <endpoint>` | | Custom base URL for the LLM endpoint | `http://localhost:3001/v1` |
-| `--confirm` | `-c` | Require manual user approval before running any tool | Off (`auto-approve`) |
-| `--auto-approve` | `-y` | Automatically execute tools without asking confirmation | On |
+| `--confirm` | `-c` | Require approval for file changes, shell commands, and sensitive reads | On (default) |
+| `--auto-approve` | `-y` | Automatically execute tools without asking confirmation; required for unattended tool actions | Off |
 | `--doctor` | | Run system and API connectivity diagnostics | None |
 | `--help` | `-h` | Display help screen with all flags and commands | None |
 
@@ -361,15 +362,15 @@ Type these commands directly inside the interactive prompt:
 | `/turns [n]` | View or change tool iteration limit (e.g. `/turns 150`) |
 | `/permissions` | Toggle approval mode between `auto` and `confirm` |
 | `/diff [on\|off]` | Toggle visual colored side-by-side git diffs for file edits |
-| `/tokens` or `/stats` | View active session statistics, turn counts, and model info |
+| `/tokens` or `/stats` | View model info, estimated context size, and any token totals reported by the provider |
 
 ### Project & Codebase Inspection
 | Command | Description |
 | :--- | :--- |
-| `/scan` or `/reindex` | Deeply inspect project files, update `information.md`, and reload context |
+| `/scan` or `/reindex` | Rebuild `information.md` from inspected files and keep the active conversation |
 | `/info` or `/context` | View foundational project context loaded from `information.md` |
 | `/project` or `/setup` | Re-run project setup wizard and switch target project folder |
-| `/init` or `/in` | Analyze project structure and create an in-detail `cortex.md` |
+| `/init` or `/in` `[path] [--force]` | Inspect a project and create `cortex.md`; `--force` replaces an existing guide |
 | `/memory` | Inspect currently loaded project guidelines and memory from `cortex.md` |
 | `/compact` | Compact conversation history into a concise summary to conserve tokens |
 | `/git` | Show git branch, working tree changes, and recent commit history |
@@ -451,17 +452,18 @@ The agent autonomously utilizes 8 built-in machine tools:
 
 ## 11. Project Memory (`cortex.md`) & Knowledge Base (`information.md`)
 
-Cortex CLI features comprehensive in-detail project memory to maximize agent intelligence:
+Cortex CLI can generate project memory from files it inspects:
 
-### 1. In-Detail Project Memory (`cortex.md`)
-- **Created via `/init` or `/in`**: Automatically inspects the entire project codebase, compiling architecture overview, executive summary, dependencies, routes, components, scripts, and conventions into an in-detail `cortex.md` file.
-- **Default Memory**: Automatically loaded into the agent's system prompt in every new session.
+### 1. Project Memory (`cortex.md`)
+- **Created via `/init` or `/in`**: Inspects readable project text files and records detected stack, entry points, scripts, routes, exports, tests, and conventions with source paths. Generated and private paths are skipped; the guide reports scan limits.
+- **Target and replacement**: `/init <path>` selects another project. An existing guide is preserved unless you pass `--force`. From a shell, use `node cli.js --dir <path> --init --force`.
+- **Default Memory**: Loaded into the agent's system prompt in new sessions. When present, it takes precedence over `information.md`.
 - **Inspect Anytime**: Run `/memory` to view active project memory.
 
 ### 2. Foundational Architecture Guide (`information.md`)
 - **Auto-Generated**: Created during first-run setup or via `/scan` / `node cli.js --scan`.
-- **Deep Inspection**: Analyzes `package.json`, `tsconfig.json`, `next.config.*`, maps routes (`/`, `/about`, `/projects`), categorizes client vs server components, and records available build commands.
-- **Automatic Context Injection**: Loaded into the agent's system prompt from Turn 1 of every session (`/new`, `--new`, or resumed).
+- **Inspection**: Uses the same analyzer as `/init` for package manifests, local imports, Next.js file routes, tests, and configuration.
+- **Automatic Context Injection**: Loaded into the agent's system prompt when no `cortex.md` is present.
 - **Inspect Anytime**: Run `/info` or `node cli.js --info` to inspect the loaded context.
 
 ---
@@ -473,16 +475,12 @@ If you experience connection problems or model errors, run:
 ```bash
 node cli.js --doctor
 ```
-This tests:
-- FreeLLMAPI / OpenAI endpoint reachability.
-- API Key validity.
-- Model availability and routing.
-- Project memory (`cortex.md`) and context (`information.md`) status.
-- Git repository branch and working tree.
+The command checks the model list endpoint, reports whether it lists the selected model, and shows the local project and Git branch. It uses a model list request, so verifying chat generation requires a chat request.
 
-### 10-Attempt Connection Resilience
+### Connection Retries and Timeouts
 When network disruptions, Wi-Fi drops, or server reloads occur:
-- **10 Progressive Retries**: Automatically retries up to 10 times with progressive exponential backoff (1.5s, 2.0s, 2.5s... up to 5s delay), providing ~35 seconds of recovery window.
+- **Progressive Retries**: Automatically retries up to 10 times by default, with delays from 1.5 to 5 seconds. Set `MAX_RETRIES` in your environment or `.env` to change the limit.
+- **Chat Timeout**: Set `OPENAI_TIMEOUT_MS` to change the 120,000 ms default for each chat request cycle, including retries and streaming.
 - **Live Terminal Indicators**: Displays real-time progress: `⏳ Connection dropped (<reason>). Retrying (n/10) in <x>s...`.
-- **Automatic Failover to `auto` Router**: If a specific upstream model experiences rate limits (`429`) or provider gateway errors (`502`/`503`/`504`), the CLI automatically switches to the `auto` routing model after 3 attempts so your workflow is never interrupted.
+- **Fallback to `auto`**: After repeated transient HTTP errors, the CLI tries the provider's `auto` model for that reply. Subsequent prompts start with the selected model.
 - **History Integrity Cleanup**: If an outage persists after 10 attempts, the CLI cleanly pops the un-responded user prompt (`history.pop()`) and returns to the interactive prompt (`╰─❯ `) without crashing or corrupting conversation context.

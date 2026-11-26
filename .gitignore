@@ -3,8 +3,12 @@ node_modules/
 
 # Environment Variables
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
 
 # Sessions & Conversation History
 .config/
@@ -21,6 +25,8 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 logs/
+*.tgz
+.cortex-*.tmp
 
 # Operating System Files
 .DS_Store

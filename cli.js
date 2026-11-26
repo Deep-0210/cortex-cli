@@ -17,9 +17,14 @@
  */
 
 const fs = require("fs");
+const os = require("node:os");
 const path = require("path");
 const readline = require("readline");
-const { exec, execSync } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
+const { randomUUID } = require("node:crypto");
+const { setTimeout: delay } = require("node:timers/promises");
+const { analyzeProjectForInit, generateProjectGuide, isPrivateFile } = require("./project-init");
+const { version: VERSION } = require("./package.json");
 
 // ─────────────────────────────────────────────────────────────
 // 1. Brand Styling & Theme (Cortex CLI Aesthetic)
@@ -63,8 +68,10 @@ function loadEnvironmentConfig() {
     apiKey: process.env.OPENAI_API_KEY || null,
     baseUrl: process.env.OPENAI_BASE_URL || null,
     model: process.env.OPENAI_MODEL || null,
-    effort: process.env.OPENAI_EFFORT || null,
+    effort: process.env.OPENAI_EFFORT || process.env.REASONING_EFFORT || null,
     maxTurns: process.env.MAX_TURNS || process.env.MAX_TOOL_ITERATIONS || null,
+    maxRetries: process.env.MAX_RETRIES ?? null,
+    requestTimeout: process.env.OPENAI_TIMEOUT_MS ?? null,
     workingDir: process.env.WORKING_DIR || process.env.PROJECT_DIR || null
   };
 
@@ -94,54 +101,25 @@ function loadEnvironmentConfig() {
     try {
       const content = fs.readFileSync(envFile, "utf8");
       const lines = content.split(/\r?\n/);
+      const values = new Map();
       for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-
-        // KEY=VALUE
-        const kvMatch = trimmed.match(/^([A-Za-z0-9_]+)\s*=\s*["']?(.*?)["']?$/);
-        if (kvMatch) {
-          const [, key, val] = kvMatch;
-          if (key === "OPENAI_API_KEY" && !config.apiKey) config.apiKey = val;
-          if (key === "OPENAI_BASE_URL" && !config.baseUrl) config.baseUrl = val;
-          if (key === "OPENAI_MODEL" && !config.model) config.model = val;
-          if (key === "PORT" && !config.baseUrl) config.baseUrl = `http://localhost:${val}/v1`;
-          if ((key === "MAX_TURNS" || key === "MAX_TOOL_ITERATIONS") && !config.maxTurns) config.maxTurns = parseInt(val, 10);
-          if ((key === "WORKING_DIR" || key === "PROJECT_DIR") && !config.workingDir) {
-            config.workingDir = path.isAbsolute(val) ? val : path.resolve(path.dirname(envFile), val);
-          }
-          if (key === "REASONING_EFFORT" && !config.effort) config.effort = val;
-        }
-
-        // PowerShell style: $env:OPENAI_API_KEY = "..."
-        const psKeyMatch = trimmed.match(/^\$env:([A-Za-z0-9_]+)\s*=\s*["']?(.*?)["']?$/i);
-        if (psKeyMatch) {
-          const [, key, val] = psKeyMatch;
-          if (key.toUpperCase() === "OPENAI_API_KEY" && !config.apiKey) config.apiKey = val;
-          if (key.toUpperCase() === "OPENAI_BASE_URL" && !config.baseUrl) config.baseUrl = val;
-          if ((key.toUpperCase() === "MAX_TURNS" || key.toUpperCase() === "MAX_TOOL_ITERATIONS") && !config.maxTurns) config.maxTurns = parseInt(val, 10);
-          if ((key.toUpperCase() === "WORKING_DIR" || key.toUpperCase() === "PROJECT_DIR") && !config.workingDir) {
-            config.workingDir = path.isAbsolute(val) ? val : path.resolve(path.dirname(envFile), val);
-          }
-          if (key.toUpperCase() === "REASONING_EFFORT" && !config.effort) config.effort = val;
-        }
-
-        // Commented freeLLMAPI key
-        if (!config.apiKey) {
-          const freellmMatch = trimmed.match(/(freellmapi-[a-f0-9]{30,})/i);
-          if (freellmMatch) config.apiKey = freellmMatch[1];
-        }
-
-        // Commented models or efforts
-        if (!config.model) {
-          const modelMatch = trimmed.match(/#\s*\/model\s+([a-zA-Z0-9_.-]+)/i);
-          if (modelMatch) config.model = modelMatch[1];
-        }
-        if (!config.effort) {
-          const effortMatch = trimmed.match(/#\s*\/effort\s+([a-zA-Z0-9_.-]+)/i);
-          if (effortMatch) config.effort = effortMatch[1];
-        }
+        const match = line.trim().match(/^(?:\$env:|export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$/i);
+        if (!match) continue;
+        const quoted = match[2].match(/^(["'])(.*?)\1\s*(?:#.*)?$/);
+        const value = quoted ? quoted[2] : match[2].replace(/\s+#.*$/, "").trim();
+        values.set(match[1].toUpperCase(), value);
       }
+      config.apiKey ||= values.get("OPENAI_API_KEY");
+      config.baseUrl ||= values.get("OPENAI_BASE_URL");
+      const port = values.get("PORT");
+      if (!config.baseUrl && port) config.baseUrl = `http://localhost:${port}/v1`;
+      config.model ||= values.get("OPENAI_MODEL");
+      config.effort ||= values.get("OPENAI_EFFORT") || values.get("REASONING_EFFORT");
+      config.maxTurns ||= values.get("MAX_TURNS") || values.get("MAX_TOOL_ITERATIONS");
+      config.maxRetries ??= values.get("MAX_RETRIES");
+      config.requestTimeout ??= values.get("OPENAI_TIMEOUT_MS");
+      const project = values.get("WORKING_DIR") || values.get("PROJECT_DIR");
+      if (!config.workingDir && project) config.workingDir = path.resolve(path.dirname(envFile), project);
     } catch {}
   }
 
@@ -149,7 +127,12 @@ function loadEnvironmentConfig() {
   if (!config.baseUrl) config.baseUrl = "http://localhost:3001/v1";
   if (!config.model) config.model = "gemini-3.8-flash";
   if (!config.effort) config.effort = "high";
-  if (!config.maxTurns || isNaN(config.maxTurns)) config.maxTurns = 100;
+  const maxTurns = Number(config.maxTurns);
+  config.maxTurns = Number.isSafeInteger(maxTurns) && maxTurns > 0 ? maxTurns : 100;
+  const maxRetries = Number(config.maxRetries ?? 10);
+  config.maxRetries = Number.isSafeInteger(maxRetries) && maxRetries >= 0 ? maxRetries : 10;
+  const timeout = Number(config.requestTimeout ?? 120000);
+  config.requestTimeout = Number.isSafeInteger(timeout) && timeout > 0 && timeout <= 2147483647 ? timeout : 120000;
 
   return config;
 }
@@ -157,9 +140,12 @@ function loadEnvironmentConfig() {
 // ─────────────────────────────────────────────────────────────
 // 3. CLI Configuration, Setup & Flags
 // ─────────────────────────────────────────────────────────────
-const CLI_CONFIG_DIR = path.join(__dirname, ".config");
+const userConfigBase = process.platform === "win32"
+  ? process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming")
+  : process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+const CLI_CONFIG_DIR = path.join(userConfigBase, "cortex-cli");
 const SETUP_FILE = path.join(CLI_CONFIG_DIR, "setup.json");
-const LEGACY_SETUP_FILE = path.join(__dirname, ".sessions", "setup.json");
+const LEGACY_SETUP_FILES = [path.join(__dirname, ".config", "setup.json"), path.join(__dirname, ".sessions", "setup.json")];
 
 function getSessionsDir(projectDir) {
   const base = projectDir || (typeof WORKING_DIR !== "undefined" && WORKING_DIR) || process.cwd();
@@ -178,14 +164,10 @@ function ensureSessionsDir(dir) {
 }
 
 function loadSetupConfig() {
-  if (fs.existsSync(SETUP_FILE)) {
+  for (const file of [SETUP_FILE, ...LEGACY_SETUP_FILES]) {
     try {
-      return JSON.parse(fs.readFileSync(SETUP_FILE, "utf8"));
-    } catch {}
-  }
-  if (fs.existsSync(LEGACY_SETUP_FILE)) {
-    try {
-      return JSON.parse(fs.readFileSync(LEGACY_SETUP_FILE, "utf8"));
+      const config = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (typeof config?.projectDir === "string") return config;
     } catch {}
   }
   return null;
@@ -196,15 +178,17 @@ function saveSetupConfig(config) {
     if (!fs.existsSync(CLI_CONFIG_DIR)) {
       fs.mkdirSync(CLI_CONFIG_DIR, { recursive: true });
     }
-    fs.writeFileSync(SETUP_FILE, JSON.stringify(config, null, 2), "utf8");
+    replaceTextFile(SETUP_FILE, JSON.stringify(config, null, 2));
 
     // Also persist setup into the project's .session folder
     if (config && config.projectDir && fs.existsSync(config.projectDir)) {
       const projSessionDir = getSessionsDir(config.projectDir);
       ensureSessionsDir(projSessionDir);
-      fs.writeFileSync(path.join(projSessionDir, "setup.json"), JSON.stringify(config, null, 2), "utf8");
+      replaceTextFile(path.join(projSessionDir, "setup.json"), JSON.stringify(config, null, 2));
     }
-  } catch {}
+  } catch (err) {
+    console.error(`Could not save setup preferences: ${err.message}`);
+  }
 }
 
 const envConfig = loadEnvironmentConfig();
@@ -220,16 +204,12 @@ let WORKING_DIR = (envConfig.workingDir && fs.existsSync(envConfig.workingDir))
   : (setupConfig && setupConfig.projectDir && fs.existsSync(setupConfig.projectDir))
     ? setupConfig.projectDir
     : process.cwd();
-let AUTO_APPROVE = true;
+let AUTO_APPROVE = false;
 let SHOW_DIFFS = true;
 
 function migrateLegacySessionsIfNeeded() {
   try {
-    const legacyDirs = [
-      path.join(__dirname, ".sessions"),
-      path.join(__dirname, ".session"),
-      path.join(WORKING_DIR, ".sessions")
-    ];
+    const legacyDirs = [path.join(WORKING_DIR, ".sessions")];
     const targetDir = getSessionsDir(WORKING_DIR);
 
     for (const legacy of legacyDirs) {
@@ -249,27 +229,18 @@ function migrateLegacySessionsIfNeeded() {
   } catch {}
 }
 
-migrateLegacySessionsIfNeeded();
-
 const args = process.argv.slice(2);
 let singleShotPrompt = null;
 let runDoctorFlag = false;
 let initProjectFlag = false;
 let initMemoryFlag = false;
+let initForceFlag = false;
 let scanProjectFlag = false;
 let infoProjectFlag = false;
 let RESUME_FLAG = false;
 let RESUME_SESSION_ID = null;
 let NEW_SESSION_FLAG = false;
-
-// Pre-scan for --dir to establish WORKING_DIR before session lookup
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--dir" && args[i + 1]) {
-    WORKING_DIR = path.resolve(args[i + 1]);
-  } else if (args[i].startsWith("--dir=")) {
-    WORKING_DIR = path.resolve(args[i].slice("--dir=".length));
-  }
-}
+let projectDirectoryFlag = false;
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
@@ -315,9 +286,6 @@ for (let i = 0; i < args.length; i++) {
     RESUME_SESSION_ID = arg.split("=")[1];
   } else if (arg === "--resume" || arg === "-r" || arg === "--continue") {
     RESUME_FLAG = true;
-    if (args[i + 1] && !args[i + 1].startsWith("-") && i + 2 >= args.length) {
-      RESUME_SESSION_ID = args[++i];
-    }
   } else if (arg === "--new") {
     NEW_SESSION_FLAG = true;
   } else if (arg === "--url" && args[i + 1]) {
@@ -326,12 +294,16 @@ for (let i = 0; i < args.length; i++) {
     BASE_URL = arg.slice("--url=".length);
   } else if (arg === "--dir" && args[i + 1]) {
     WORKING_DIR = path.resolve(args[++i]);
+    projectDirectoryFlag = true;
   } else if (arg.startsWith("--dir=")) {
     WORKING_DIR = path.resolve(arg.slice("--dir=".length));
+    projectDirectoryFlag = true;
   } else if (arg === "--init-project" || arg === "--setup") {
     initProjectFlag = true;
   } else if (arg === "--init" || arg === "--in") {
     initMemoryFlag = true;
+  } else if (arg === "--force" || arg === "-f") {
+    initForceFlag = true;
   } else if (arg === "--scan") {
     scanProjectFlag = true;
   } else if (arg === "--info") {
@@ -343,12 +315,15 @@ for (let i = 0; i < args.length; i++) {
   } else if (arg === "--doctor") {
     runDoctorFlag = true;
   } else if (arg === "--version" || arg === "-v") {
-    console.log("Cortex CLI v2.5.0");
+    console.log(`Cortex CLI v${VERSION}`);
     process.exit(0);
   } else if (arg === "--help" || arg === "-h") {
     printHelpAndExit();
   } else if (arg.startsWith("freellmapi-") || arg.startsWith("sk-")) {
     API_KEY = arg;
+  } else if (arg === "--") {
+    singleShotPrompt = args.slice(i + 1).join(" ");
+    break;
   } else if (arg.startsWith("--") && arg.length > 2) {
     const candidate = arg.slice(2);
     RESUME_SESSION_ID = candidate;
@@ -358,6 +333,8 @@ for (let i = 0; i < args.length; i++) {
     break;
   }
 }
+
+BASE_URL = BASE_URL.replace(/\/+$/, "");
 
 function printHelpAndExit() {
   console.log(`
@@ -373,6 +350,7 @@ ${THEME.bold}Usage:${THEME.reset}
   node cli.js --resume                 Resume your previous conversation session
   node cli.js --new                    Start a brand-new session
   node cli.js --init-project           Configure project folder & generate information.md
+  node cli.js --init [--force]         Inspect project and create cortex.md
   node cli.js --scan                   Deeply inspect project files, update information.md & exit
   node cli.js --info                   View current project context and architecture summary
   node cli.js "task description"       Run single-shot task and exit
@@ -389,13 +367,13 @@ ${THEME.bold}Options:${THEME.reset}
   --effort <level>     Reasoning effort (high, medium, low, none, off)
   --max-turns <n>, -m  Max autonomous tool iterations per prompt (default: 100)
   --init-project       Run first-time project setup & environment check
-  --init, --in         Analyze project workspace & generate comprehensive cortex.md
+  --init, --in         Inspect project workspace & create cortex.md (use --force to replace)
   --scan               Scan project files, generate information.md, and exit
   --info               Inspect current project context and architecture
   --url <endpoint>     Custom base URL (default: http://localhost:3001/v1)
   --dir <path>         Target working directory (default: current directory)
-  --confirm, -c        Require interactive confirmation before tool execution
-  --auto-approve, -y   Auto-execute tools without prompting (default)
+  --confirm, -c        Confirm file changes, shell commands, and sensitive reads (default)
+  --auto-approve, -y   Auto-execute tools without prompting
   --doctor             Check FreeLLMAPI connection, model, & local environment
   -h, --help           Show this help message
 
@@ -411,7 +389,7 @@ ${THEME.bold}In-Session Slash Commands:${THEME.reset}
   /scan                Deeply inspect project files and regenerate information.md
   /info                View foundational project context loaded from information.md
   /project             Re-run project setup wizard and switch target project folder
-  /init, /in           Analyze workspace and create an in-detail cortex.md project guide
+  /init, /in [path]    Inspect project and create cortex.md (add --force to replace)
   /memory              View active project memory loaded from cortex.md
   /compact             Compact and summarize conversation context
   /tokens              Show conversation turn count and token usage estimate
@@ -436,15 +414,16 @@ ${THEME.bold}In-Session Slash Commands:${THEME.reset}
 // 4. Git Helper, Codebase Scanner & Project Memory
 // ─────────────────────────────────────────────────────────────
 function getGitBranch(cwd = WORKING_DIR) {
+  const options = { cwd, stdio: ["ignore", "pipe", "ignore"], timeout: 1000 };
   try {
-    const branch = execSync("git rev-parse --abbrev-ref HEAD", {
-      cwd,
-      stdio: ["ignore", "pipe", "ignore"],
-      timeout: 1000
-    }).toString().trim();
-    return branch || null;
+    return execFileSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], options).toString().trim() || null;
   } catch {
-    return null;
+    try {
+      const commit = execFileSync("git", ["rev-parse", "--short", "HEAD"], options).toString().trim();
+      return commit ? `detached at ${commit}` : null;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -480,1014 +459,33 @@ function getProjectName(cwd = WORKING_DIR) {
   return path.basename(path.resolve(cwd)) || cwd;
 }
 
+let interactiveReadline = null;
+let cancelConsoleQuestion = null;
+
 function askConsoleQuestion(query) {
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
+  if (!process.stdin.isTTY || interactiveReadline?.closed) return Promise.resolve(null);
+  const ownsInterface = !interactiveReadline;
+  const rl = interactiveReadline || readline.createInterface({ input: process.stdin, output: process.stdout });
   return new Promise((resolve) => {
-    rl.question(query, (ans) => {
-      rl.close();
-      resolve(ans);
-    });
-  });
-}
-
-function analyzeProjectCodebase(projectDir) {
-  const IGNORED_DIRS = new Set([
-    "node_modules", ".git", ".next", "dist", "build", ".cache", "coverage",
-    ".sessions", ".session", ".turbo", ".vercel", "out", "bin", "obj", ".idea", ".vscode",
-    "tmp", "temp", "vendor", "__pycache__", ".pytest_cache"
-  ]);
-
-  const IGNORED_FILES = new Set([
-    "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb",
-    ".DS_Store", "Thumbs.db", "tsconfig.tsbuildinfo", "information.md",
-    "cortex.md", "CORTEX.md", "CLAUDE.md", "__cortex.md"
-  ]);
-
-  const BINARY_EXTENSIONS = new Set([
-    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".bmp",
-    ".pdf", ".zip", ".tar", ".gz", ".woff", ".woff2", ".ttf", ".eot",
-    ".mp3", ".mp4", ".mov", ".avi", ".exe", ".dll", ".so", ".dylib",
-    ".map", ".tsbuildinfo", ".lock", ".bin"
-  ]);
-
-  function scan(dir, baseDir = dir, depth = 0) {
-    if (depth > 6) return [];
-    let items = [];
-    let entries = [];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return items;
-    }
-
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      const relPath = path.relative(baseDir, fullPath).replace(/\\/g, "/");
-
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name)) continue;
-        items.push({ type: "dir", name: entry.name, path: relPath, fullPath, depth });
-        items = items.concat(scan(fullPath, baseDir, depth + 1));
-      } else if (entry.isFile()) {
-        if (IGNORED_FILES.has(entry.name)) continue;
-        const ext = path.extname(entry.name).toLowerCase();
-        if (BINARY_EXTENSIONS.has(ext)) continue;
-
-        try {
-          const stats = fs.statSync(fullPath);
-          let lineCount = 0;
-          let preview = "";
-          let fullContent = "";
-          if (stats.size < 500000) {
-            fullContent = fs.readFileSync(fullPath, "utf8");
-            const lines = fullContent.split(/\r?\n/);
-            lineCount = lines.length;
-            preview = lines.slice(0, 60).join("\n");
-          }
-          items.push({
-            type: "file",
-            name: entry.name,
-            path: relPath,
-            fullPath,
-            ext,
-            size: stats.size,
-            lineCount,
-            preview,
-            fullContent,
-            depth
-          });
-        } catch {}
+    const controller = new AbortController();
+    const finish = (answer = "") => {
+      cancelConsoleQuestion = null;
+      rl.removeListener("close", cancel);
+      if (ownsInterface) {
+        rl.removeListener("SIGINT", cancel);
+        rl.close();
       }
-    }
-    return items;
-  }
-
-  const items = scan(projectDir);
-  const files = items.filter((i) => i.type === "file");
-  const dirs = items.filter((i) => i.type === "dir");
-  const totalLines = files.reduce((acc, f) => acc + (f.lineCount || 0), 0);
-
-  const extCounts = {};
-  for (const f of files) {
-    const ext = f.ext || "no-ext";
-    extCounts[ext] = (extCounts[ext] || 0) + 1;
-  }
-
-  // 1. Package.json analysis
-  let pkg = null;
-  const pkgFile = files.find((f) => f.path === "package.json");
-  if (pkgFile) {
-    try {
-      pkg = JSON.parse(fs.readFileSync(pkgFile.fullPath, "utf8"));
-    } catch {}
-  }
-
-  // 2. TypeScript / JS config
-  let tsconfig = null;
-  const tsconfigFile = files.find((f) => f.path === "tsconfig.json" || f.path === "jsconfig.json");
-  if (tsconfigFile) {
-    try {
-      const raw = tsconfigFile.fullContent || fs.readFileSync(tsconfigFile.fullPath, "utf8");
-      const cleaned = stripJsonComments(raw);
-      tsconfig = JSON.parse(cleaned);
-    } catch {}
-  }
-
-  // 3. README.md analysis
-  let readmeContent = "";
-  const readmeFile = files.find((f) => f.name.toLowerCase() === "readme.md");
-  if (readmeFile) {
-    try {
-      readmeContent = fs.readFileSync(readmeFile.fullPath, "utf8");
-    } catch {}
-  }
-
-  // 4. Central Config / Data Store detection
-  let centralConfig = null;
-  const configCandidates = files.filter(
-    (f) =>
-      (f.path.startsWith("src/config/") ||
-        f.path.startsWith("config/") ||
-        f.path.startsWith("src/data/") ||
-        f.path.startsWith("data/")) &&
-      (f.ext === ".ts" || f.ext === ".js" || f.ext === ".json")
-  );
-
-  for (const cf of configCandidates) {
-    const content = cf.fullContent || (fs.existsSync(cf.fullPath) ? fs.readFileSync(cf.fullPath, "utf8") : "");
-    if (content.includes("portfolioConfig") || content.includes("siteConfig") || content.includes("appConfig") || cf.name.includes("portfolio")) {
-      centralConfig = {
-        file: cf.path,
-        fullPath: cf.fullPath,
-        content
-      };
-      break;
-    }
-  }
-
-  // 5. Owner / Developer detection
-  let owner = null;
-  if (readmeContent) {
-    const devMatch = readmeContent.match(/>\s*\*\*Developer\*\*\s*:\s*([^\r\n]+)/i);
-    if (devMatch && devMatch[1]) {
-      owner = devMatch[1].trim();
-    } else {
-      const authorMatch = readmeContent.match(/(?:Developer|Author|Owner)\s*:\s*([^\r\n]+)/i);
-      if (authorMatch && authorMatch[1]) owner = authorMatch[1].trim();
-    }
-  }
-  if (!owner && centralConfig) {
-    const nameMatch = centralConfig.content.match(/name\s*:\s*["']([^"']+)["']/);
-    const roleMatch = centralConfig.content.match(/role\s*:\s*["']([^"']+)["']/);
-    if (nameMatch && nameMatch[1]) {
-      const roleStr = roleMatch && roleMatch[1] ? ` (${roleMatch[1].split("|")[0].trim()})` : "";
-      owner = `${nameMatch[1]}${roleStr}`;
-    }
-  }
-  if (!owner && pkg && pkg.author) {
-    owner = typeof pkg.author === "string" ? pkg.author : pkg.author.name;
-  }
-
-  // 6. Local Dev / Start Port detection
-  let devPort = null;
-  if (pkg && pkg.scripts) {
-    for (const cmd of Object.values(pkg.scripts)) {
-      const portMatch = cmd.match(/(?:-p|--port|PORT=)\s*["']?(\d{2,5})["']?/i);
-      if (portMatch && portMatch[1]) {
-        devPort = portMatch[1];
-        break;
-      }
-    }
-  }
-
-  // 7. Framework detection & Primary Stack
-  const detectedFrameworks = [];
-  const deps = { ...(pkg?.dependencies || {}), ...(pkg?.devDependencies || {}) };
-
-  const nextVer = deps["next"] ? deps["next"].replace(/[\^~]/, "") : null;
-  const reactVer = deps["react"] ? deps["react"].replace(/[\^~]/, "") : null;
-  const tailwindVer = deps["tailwindcss"] ? (deps["tailwindcss"].includes("4") ? "Tailwind CSS v4" : "Tailwind CSS") : null;
-  const tsVer = deps["typescript"] ? (deps["typescript"].includes("5") ? "TypeScript 5" : "TypeScript") : null;
-
-  if (nextVer) detectedFrameworks.push(`Next.js ${nextVer}`);
-  if (reactVer) detectedFrameworks.push(`React ${reactVer}`);
-  if (tailwindVer) detectedFrameworks.push(tailwindVer);
-  if (tsVer) detectedFrameworks.push(tsVer);
-
-  if (deps["vue"]) detectedFrameworks.push(`Vue (${deps["vue"]})`);
-  if (deps["@angular/core"]) detectedFrameworks.push("Angular");
-  if (deps["svelte"]) detectedFrameworks.push("Svelte");
-  if (deps["express"]) detectedFrameworks.push("Express");
-  if (deps["@nestjs/core"]) detectedFrameworks.push("NestJS");
-  if (deps["framer-motion"]) detectedFrameworks.push("Framer Motion");
-  if (deps["prisma"] || deps["@prisma/client"]) detectedFrameworks.push("Prisma ORM");
-  if (deps["drizzle-orm"]) detectedFrameworks.push("Drizzle ORM");
-
-  // 8. Project description
-  let description = pkg?.description;
-  const prjName = pkg?.name || path.basename(projectDir);
-  if (!description || description === "Software Engineering Project" || description.trim() === "") {
-    if (prjName.toLowerCase().includes("portfolio") || centralConfig?.file.includes("portfolio")) {
-      description = `Personal Developer Portfolio & Engineering Showcase built with ${detectedFrameworks.join(", ") || "Next.js & React"}.`;
-    } else if (readmeContent) {
-      const descMatch = readmeContent.match(/>\s*\*\*Description\*\*\s*:\s*([^\r\n]+)/i);
-      if (descMatch) description = descMatch[1].trim();
-    }
-  }
-  if (!description) {
-    description = `Modern full-stack application built with ${detectedFrameworks.join(", ") || "Node.js"}.`;
-  }
-
-  // 9. Root Layout & Global Styles detection
-  let rootLayout = null;
-  const layoutFile = files.find((f) => f.path.match(/(?:src\/)?app\/layout\.[a-z0-9]+/i));
-  if (layoutFile) {
-    const isClient = layoutFile.preview.includes('"use client"') || layoutFile.preview.includes("'use client'");
-    rootLayout = {
-      file: layoutFile.path,
-      type: isClient ? 'Client Component ("use client")' : "Server Component",
-      desc: "Global root layout embedding `Navbar`, `Footer`, ambient `ParticleBackground`, fonts, and metadata."
+      resolve(answer);
     };
-  }
-
-  let globalStyles = null;
-  const cssFile = files.find((f) => f.path.match(/(?:src\/)?(?:app\/)?globals?\.css/i) || f.path === "src/index.css");
-  if (cssFile) {
-    globalStyles = {
-      file: cssFile.path,
-      type: "CSS",
-      desc: 'Tailwind CSS v4 `@import "tailwindcss";` and custom dark/light theme tokens.'
+    const cancel = () => {
+      controller.abort();
+      finish(null);
     };
-  }
-
-  // 10. Routes detection
-  const routes = [];
-  for (const f of files) {
-    if (f.path.match(/(?:src\/)?app\/(.+)\/page\.[a-z0-9]+/i)) {
-      const match = f.path.match(/(?:src\/)?app\/(.+)\/page\.[a-z0-9]+/i);
-      const isClient = f.preview.includes('"use client"') || f.preview.includes("'use client'");
-      const routePath = "/" + match[1].replace(/\\/g, "/");
-
-      let desc = "";
-      if (routePath === "/about") desc = "Comprehensive biography, professional background, development philosophy, and education history.";
-      else if (routePath === "/experience") desc = "Professional experience timeline at Radixweb, role responsibilities, key achievements, and technologies used.";
-      else if (routePath === "/projects") desc = "Showcase of featured and full-stack projects with technology badges, live preview links, and GitHub repositories.";
-      else if (routePath === "/skills") desc = "Technical skill matrix categorized into Frontend, Backend, Databases, DevOps, and Development Tools.";
-      else if (routePath === "/contact") desc = "Contact channels (verified email, LinkedIn, GitHub) embedding the interactive client form.";
-      else {
-        desc = `Application route for ${routePath}`;
-      }
-
-      routes.push({
-        route: routePath,
-        file: f.path,
-        isClient: isClient ? "Client Component" : "Server Component",
-        desc
-      });
-    } else if (f.path.match(/(?:src\/)?app\/page\.[a-z0-9]+/i)) {
-      const isClient = f.preview.includes('"use client"') || f.preview.includes("'use client'");
-      routes.push({
-        route: "/",
-        file: f.path,
-        isClient: isClient ? "Client Component" : "Server Component",
-        desc: "Main landing page featuring Hero presentation, animated headline, quick profile summary, and primary call-to-action buttons."
-      });
-    } else if (f.path.match(/(?:src\/)?pages\/(.+)\.[a-z0-9]+/i) && !f.path.includes("_app") && !f.path.includes("_document")) {
-      const match = f.path.match(/(?:src\/)?pages\/(.+)\.[a-z0-9]+/i);
-      const r = match[1].replace(/\\/g, "/").replace(/\/index$/, "") || "/";
-      routes.push({
-        route: r.startsWith("/") ? r : "/" + r,
-        file: f.path,
-        isClient: "Pages Router",
-        desc: `Page route ${r}`
-      });
-    }
-  }
-
-  // Sort routes: "/" first, then alphabetically
-  routes.sort((a, b) => {
-    if (a.route === "/") return -1;
-    if (b.route === "/") return 1;
-    return a.route.localeCompare(b.route);
+    cancelConsoleQuestion = cancel;
+    rl.once("close", cancel);
+    if (ownsInterface) rl.once("SIGINT", cancel);
+    rl.question(query, { signal: controller.signal }, finish);
   });
-
-  // 11. Components detection with Purpose & Exports
-  const components = [];
-  for (const f of files) {
-    if (f.path.includes("components/") || f.path.includes("src/components/")) {
-      const isClient = f.preview.includes('"use client"') || f.preview.includes("'use client'");
-      const exportMatches = f.preview.match(/export\s+(?:default\s+)?(?:function|const|class)\s+([A-Za-z0-9_]+)/g) || [];
-      const exportNames = exportMatches.map((m) => m.replace(/export\s+(default\s+)?(function|const|class)\s+/, "").trim());
-      const compName = path.basename(f.name, f.ext);
-
-      let purpose = "";
-      if (compName === "Navbar") {
-        purpose = "Sticky header navigation with active page indicators, smooth transitions, and mobile hamburger drawer.";
-      } else if (compName === "Footer") {
-        purpose = "Universal footer with quick navigation links, verified social badges, and copyright notice.";
-      } else if (compName === "ContactForm") {
-        purpose = "Interactive contact inquiry form with controlled inputs, status feedback, and form validation.";
-      } else if (compName === "HeroAnimatedIcon") {
-        purpose = "Interactive animated 3D visual card with floating badges and gradient effects on the home page.";
-      } else if (compName === "ParticleBackground") {
-        purpose = "Subtle, high-performance canvas-based ambient particle animation background.";
-      } else if (compName === "ProjectCard") {
-        purpose = "Reusable project display card with tag badges, descriptions, GitHub link, and live demo action buttons.";
-      } else if (compName === "SocialIcons") {
-        purpose = "Social media icon links for LinkedIn, GitHub, and Email (deep485386@gmail.com).";
-      } else if (f.preview.includes("<canvas") || f.preview.includes("requestAnimationFrame")) {
-        purpose = "Canvas-based animated visual background rendering.";
-      } else if (f.preview.includes("<form") || f.preview.includes("onSubmit")) {
-        purpose = "Interactive form component with controlled inputs and submission handling.";
-      } else if (f.preview.includes("<nav") || f.preview.includes("hamburger")) {
-        purpose = "Navigation header and menu drawer component.";
-      } else {
-        purpose = `Reusable UI component for ${compName}.`;
-      }
-
-      components.push({
-        file: f.path,
-        name: compName,
-        exports: exportNames.join(", ") || compName,
-        isClient: isClient ? "Client" : "Server",
-        purpose
-      });
-    }
-  }
-
-  // Sort components alphabetically
-  components.sort((a, b) => a.name.localeCompare(b.name));
-
-  // 12. Central Data Store analysis details
-  let centralDataAnalysis = null;
-  if (centralConfig) {
-    const raw = centralConfig.content;
-    const bullets = [];
-
-    // Personal info
-    const nameM = raw.match(/name\s*:\s*["']([^"']+)["']/);
-    const roleM = raw.match(/role\s*:\s*["']([^"']+)["']/);
-    const locM = raw.match(/location\s*:\s*["']([^"']+)["']/);
-    if (nameM && nameM[1]) {
-      const name = nameM[1];
-      const role = roleM && roleM[1] ? roleM[1].split("|")[0].trim() : "";
-      const loc = locM && locM[1] ? locM[1] : "";
-      bullets.push(`- **Personal Info**: Name ("${name}"), role ("${role}"), headline, location ("${loc}").`);
-    }
-
-    // Contact & Socials
-    const emailM = raw.match(/email\s*:\s*["']([^"']+)["']/);
-    const ghM = raw.match(/github\s*:\s*["']([^"']+)["']/);
-    const liM = raw.match(/linkedin\s*:\s*["']([^"']+)["']/);
-    if (emailM || ghM || liM) {
-      bullets.push(
-        `- **Contact & Socials**: Email (\`${emailM ? emailM[1] : ""}\`), GitHub (\`${ghM ? ghM[1] : ""}\`), LinkedIn (\`${liM ? liM[1] : ""}\`).`
-      );
-    }
-
-    // About section
-    if (raw.includes("about:") || raw.includes("bioParagraph")) {
-      bullets.push(`- **About Section**: Multi-paragraph bio highlighting full-stack engineering, performance optimization, and clean architecture.`);
-    }
-
-    // Experience
-    if (raw.includes("experience:") || raw.includes("Experience")) {
-      bullets.push(`- **Experience Records**: Timeline of roles, responsibilities, and achievements at Radixweb.`);
-    }
-
-    // Projects
-    if (raw.includes("projects:") || raw.includes("Project")) {
-      bullets.push(`- **Projects Catalog**: Array of \`Project\` objects (title, description, tags, GitHub link, live preview URL, featured flag).`);
-    }
-
-    // Skills
-    if (raw.includes("skills:") || raw.includes("SkillCategory")) {
-      bullets.push(`- **Skill Matrix**: Array of \`SkillCategory\` items (Frontend, Backend, Databases, Tools).`);
-    }
-
-    centralDataAnalysis = {
-      file: centralConfig.file,
-      bullets
-    };
-  }
-
-  // 13. Tree structure generation
-  const treeLines = buildAnnotatedDirectoryTree(projectDir, files, dirs);
-
-  return {
-    projectName: prjName,
-    version: pkg?.version || "1.0.0",
-    owner,
-    description,
-    totalFiles: files.length,
-    totalLines,
-    extCounts,
-    pkg,
-    tsconfig,
-    devPort,
-    detectedFrameworks,
-    rootLayout,
-    globalStyles,
-    routes,
-    components,
-    centralDataAnalysis,
-    treeLines,
-    files,
-    dirs
-  };
-}
-
-// ─────────────────────────────────────────────────────────────
-// Dependency Dictionary & Smart Analysis Helpers
-// ─────────────────────────────────────────────────────────────
-const DEPENDENCY_KNOWLEDGE_BASE = {
-  // Core Frameworks & Runtimes
-  "next": "React framework utilizing App Router architecture, Server Components, and optimized image/font loading.",
-  "react": "React 19 core library.",
-  "react-dom": "React 19 DOM renderer.",
-  "vue": "Progressive JavaScript framework for building reactive user interfaces.",
-  "nuxt": "Intuitive Vue framework for full-stack and SSR web applications.",
-  "@angular/core": "Enterprise TypeScript-based web application framework.",
-  "svelte": "Cybernetically enhanced web apps with compile-time reactivity.",
-  "@sveltejs/kit": "Full-stack application framework for Svelte.",
-  "astro": "Content-driven web framework designed for speed and content islands.",
-  "remix": "Full-stack web framework focused on web standards and modern UX.",
-  "express": "Fast, unopinionated, minimalist web framework for Node.js.",
-  "fastify": "High-performance, low-overhead web framework for Node.js.",
-  "koa": "Next generation web framework designed by the team behind Express.",
-  "hono": "Ultrafast, lightweight web standards framework for edge and Node.js.",
-  "@nestjs/core": "Progressive Node.js framework for building efficient and scalable enterprise backends.",
-
-  // Icons & UI Libraries
-  "lucide-react": "Modern feather-derived vector icons used across navigation, social links, and cards.",
-  "lucide-vue-next": "Lucide vector icon library for Vue 3.",
-  "@radix-ui/react-slot": "Radix UI composable primitive slot component.",
-  "@radix-ui/react-dialog": "Radix UI accessible modal dialog primitive.",
-  "@radix-ui/react-dropdown-menu": "Radix UI accessible dropdown menu primitive.",
-  "framer-motion": "Production-ready motion and gesture library for React.",
-  "@heroicons/react": "Handcrafted SVG icons by the makers of Tailwind CSS.",
-  "react-icons": "Popular icon library aggregating FontAwesome, Material, and Feather icons.",
-
-  // Styling & PostCSS
-  "tailwindcss": "Modern utility-first CSS framework v4 engine.",
-  "@tailwindcss/postcss": "PostCSS plugin integrating Tailwind CSS v4 engine.",
-  "postcss": "Tool for transforming CSS with PostCSS plugins.",
-  "autoprefixer": "PostCSS plugin to parse CSS and add vendor prefixes.",
-  "clsx": "Utility for constructing className strings conditionally.",
-  "tailwind-merge": "Utility to merge Tailwind CSS classes in JS without style conflicts.",
-  "sass": "Syntactically Awesome Style Sheets preprocessor.",
-  "styled-components": "Visual primitives for styling React components using tagged template literals.",
-  "@emotion/react": "Performant and flexible CSS-in-JS library for React.",
-
-  // Compilers, Linters & Language
-  "@swc/helpers": "SWC compiler optimization helpers for blazing-fast bundling.",
-  "@swc/core": "Super-fast TypeScript / JavaScript compiler written in Rust.",
-  "typescript": "Strict type-checking and interface enforcement.",
-  "eslint": "Linting and code style rules for JavaScript & TypeScript.",
-  "eslint-config-next": "Linting and code style rules for Next.js.",
-  "prettier": "Opinionated code formatter for consistent codebase styling.",
-  "babel-loader": "Webpack loader for transpiling JavaScript using Babel.",
-  "ts-node": "TypeScript execution engine and REPL for Node.js.",
-  "tsx": "TypeScript Execute: Node.js enhanced with esbuild for rapid TS execution.",
-  "esbuild": "Extremely fast JavaScript/TypeScript bundler and minifier.",
-  "vite": "Next-generation frontend tooling and rapid development server.",
-  "webpack": "Static module bundler for modern JavaScript applications.",
-
-  // Types
-  "@types/node": "TypeScript definitions for Node.js runtime APIs.",
-  "@types/react": "TypeScript definitions for React.",
-  "@types/react-dom": "TypeScript definitions for React DOM.",
-
-  // Databases & ORMs
-  "prisma": "Next-generation ORM with declarative models and migration engine.",
-  "@prisma/client": "Auto-generated and type-safe database client for Prisma.",
-  "drizzle-orm": "TypeScript ORM with type safety, schema definitions, and SQL-like syntax.",
-  "drizzle-kit": "CLI migration tool for Drizzle ORM.",
-  "mongoose": "MongoDB object modeling tool designed to work in an asynchronous environment.",
-  "mongodb": "Official MongoDB driver for Node.js.",
-  "pg": "Non-blocking PostgreSQL client for Node.js.",
-  "mysql2": "MySQL client for Node.js with prepared statements and Promise support.",
-  "redis": "High-performance in-memory key-value data store client.",
-  "ioredis": "Robust, performance-focused Redis client for Node.js.",
-
-  // State Management
-  "zustand": "Small, fast and scalable bearbones state-management solution.",
-  "@reduxjs/toolkit": "The official, opinionated, batteries-included toolset for efficient Redux development.",
-  "react-redux": "Official React bindings for Redux state container.",
-  "jotai": "Primitive and flexible state management for React based on atomic state.",
-  "recoil": "Experimental state management library for React.",
-  "mobx": "Simple, scalable state management through transparent functional reactive programming.",
-
-  // Validation & Forms
-  "zod": "TypeScript-first schema declaration and validation library.",
-  "yup": "Schema builder for value parsing and validation.",
-  "joi": "Schema description language and data validator for JavaScript.",
-  "react-hook-form": "Performant, flexible and extensible forms with easy validation.",
-  "formik": "Form management library for React.",
-
-  // Networking, Auth & Utilities
-  "axios": "Promise-based HTTP client for browser and Node.js.",
-  "jsonwebtoken": "JSON Web Token implementation for authentication.",
-  "bcrypt": "Library to help you hash passwords.",
-  "bcryptjs": "Optimized bcrypt in JavaScript with zero external dependencies.",
-  "socket.io": "Real-time bidirectional event-based communication library.",
-  "socket.io-client": "Client-side library for Socket.IO.",
-  "date-fns": "Modern JavaScript date utility library.",
-  "dayjs": "Fast 2kB alternative to Moment.js with largely compatible API.",
-  "dotenv": "Loads environment variables from .env file into process.env.",
-  "cors": "Node.js package for providing Connect/Express middleware with CORS.",
-  "nodemailer": "Send e-mails with Node.js effortlessly."
-};
-
-function stripJsonComments(str) {
-  let insideString = false;
-  let stringChar = "";
-  let insideSingleComment = false;
-  let insideMultiComment = false;
-  let result = "";
-
-  for (let i = 0; i < str.length; i++) {
-    const ch = str[i];
-    const nextCh = str[i + 1];
-
-    if (insideSingleComment) {
-      if (ch === "\n" || ch === "\r") {
-        insideSingleComment = false;
-        result += ch;
-      }
-      continue;
-    }
-
-    if (insideMultiComment) {
-      if (ch === "*" && nextCh === "/") {
-        insideMultiComment = false;
-        i++;
-      }
-      continue;
-    }
-
-    if (insideString) {
-      result += ch;
-      if (ch === "\\") {
-        i++;
-        if (i < str.length) result += str[i];
-      } else if (ch === stringChar) {
-        insideString = false;
-      }
-      continue;
-    }
-
-    if (ch === '"' || ch === "'") {
-      insideString = true;
-      stringChar = ch;
-      result += ch;
-      continue;
-    }
-
-    if (ch === "/" && nextCh === "/") {
-      insideSingleComment = true;
-      i++;
-      continue;
-    }
-
-    if (ch === "/" && nextCh === "*") {
-      insideMultiComment = true;
-      i++;
-      continue;
-    }
-
-    result += ch;
-  }
-
-  return result.replace(/,\s*([\]}])/g, "$1");
-}
-
-function buildAnnotatedDirectoryTree(projectDir, files, dirs) {
-  const baseName = path.basename(projectDir);
-  const lines = [`${baseName}/`];
-
-  const publicFiles = files.filter((f) => f.path.startsWith("public/"));
-  if (publicFiles.length > 0) {
-    lines.push(`  ├── public/                     # Static assets, SVG icons, and favicon`);
-    publicFiles.forEach((f, idx) => {
-      const isLast = idx === publicFiles.length - 1;
-      lines.push(`  │   ${isLast ? "└──" : "├──"} ${f.name}`);
-    });
-  }
-
-  const srcDir = dirs.find((d) => d.path === "src");
-  if (srcDir) {
-    lines.push(`  ├── src/`);
-    const appDir = dirs.find((d) => d.path === "src/app");
-    if (appDir) {
-      lines.push(`  │   ├── app/                    # Next.js 16 App Router pages`);
-      const routeDirs = dirs.filter((d) => d.path.startsWith("src/app/") && d.depth === 2);
-      routeDirs.forEach((rd) => {
-        lines.push(`  │   │   ├── ${rd.name}/              # /${rd.name} route`);
-        const subFiles = files.filter((f) => f.path.startsWith(rd.path + "/"));
-        subFiles.forEach((sf) => {
-          lines.push(`  │   │   │   └── ${sf.name}`);
-        });
-      });
-      const appRootFiles = files.filter((f) => f.depth === 2 && f.path.startsWith("src/app/"));
-      appRootFiles.sort((a, b) => a.name.localeCompare(b.name));
-      appRootFiles.forEach((af) => {
-        let comment = "";
-        if (af.name.includes("globals.css")) comment = "         # Tailwind v4 entry styles";
-        else if (af.name.includes("layout")) comment = "          # Root HTML layout with Navbar & Footer";
-        else if (af.name.includes("page")) comment = "            # Home landing page (/)";
-        lines.push(`  │   │   ├── ${af.name}${comment}`);
-      });
-    }
-
-    const compDir = dirs.find((d) => d.path === "src/components");
-    if (compDir) {
-      lines.push(`  │   ├── components/             # Reusable UI component library`);
-      const compFiles = files.filter((f) => f.path.startsWith("src/components/"));
-      compFiles.sort((a, b) => a.name.localeCompare(b.name));
-      compFiles.forEach((cf, idx) => {
-        const isLast = idx === compFiles.length - 1;
-        lines.push(`  │   │   ${isLast ? "└──" : "├──"} ${cf.name}`);
-      });
-    }
-
-    const configDir = dirs.find((d) => d.path === "src/config");
-    if (configDir) {
-      lines.push(`  │   └── config/                 # Central configuration and data store`);
-      const cfgFiles = files.filter((f) => f.path.startsWith("src/config/"));
-      cfgFiles.forEach((cf) => {
-        lines.push(`  │       └── ${cf.name}`);
-      });
-    }
-  }
-
-  lines.push(`  ├── .session/                   # Cortex CLI session persistence`);
-  lines.push(`  ├── cortex.md                   # Primary Cortex CLI memory & architecture guide`);
-  lines.push(`  ├── information.md              # Foundational codebase scanner context`);
-
-  const rootFiles = files.filter((f) => f.depth === 0);
-  const remainingRootFiles = rootFiles.filter(
-    (f) => !["cortex.md", "information.md", "__cortex.md", ".gitignore"].includes(f.name)
-  );
-  remainingRootFiles.sort((a, b) => a.name.localeCompare(b.name));
-
-  remainingRootFiles.forEach((rf, idx) => {
-    const isLast = idx === remainingRootFiles.length - 1;
-    let comment = "";
-    if (rf.name === "package.json") comment = "                # Project dependencies and npm scripts";
-    else if (rf.name === "tsconfig.json") comment = "               # TypeScript compiler configuration (@/* path alias)";
-    else if (rf.name === "README.md") comment = "                   # Repository documentation";
-    else if (rf.name === "next.config.ts" || rf.name === "next.config.js") comment = "              # Next.js configuration";
-    else if (rf.name.includes("postcss")) comment = "          # PostCSS configuration for Tailwind v4";
-    else if (rf.name.includes("eslint")) comment = "           # ESLint 9 configuration";
-
-    lines.push(`  ${isLast ? "└──" : "├──"} ${rf.name}${comment}`);
-  });
-
-  return lines;
-}
-
-function generateInformationMd(projectDir, analysis) {
-  const now = new Date().toLocaleString();
-  const relPath = path.resolve(projectDir);
-
-  let md = `# Project Information & Architecture Guide\n\n`;
-  md += `> **Generated by Cortex CLI** on ${now}\n`;
-  md += `> **Target Project**: \`${analysis.projectName}\` (\`${relPath}\`)\n`;
-  md += `> *This file serves as the initial architectural context and memory foundation for Cortex CLI sessions.*\n\n`;
-  md += `---\n\n`;
-
-  // 1. Executive Summary
-  md += `## 1. Executive Summary & Codebase Metrics\n\n`;
-  md += `- **Project Name**: \`${analysis.projectName}\`\n`;
-  if (analysis.owner) md += `- **Owner / Developer**: ${analysis.owner}\n`;
-  md += `- **Version**: \`${analysis.version}\`\n`;
-  md += `- **Description**: ${analysis.description}\n`;
-  md += `- **Primary Stack**: ${analysis.detectedFrameworks.join(", ") || "Node.js"}\n`;
-  if (analysis.devPort) md += `- **Local Dev Port**: \`${analysis.devPort}\` (\`http://localhost:${analysis.devPort}\`)\n`;
-  md += `- **Total Source Files**: ${analysis.totalFiles} files\n`;
-  md += `- **Total Lines of Code**: ~${analysis.totalLines.toLocaleString()} lines\n`;
-
-  const extSummary = Object.entries(analysis.extCounts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([ext, count]) => `\`${ext}\` (${count})`)
-    .join(", ");
-  md += `- **File Breakdown**: ${extSummary}\n\n`;
-  md += `---\n\n`;
-
-  // 2. Technology Stack & Dependencies
-  md += `## 2. Technology Stack & Dependencies\n\n`;
-  if (analysis.pkg) {
-    const deps = analysis.pkg.dependencies || {};
-    const devDeps = analysis.pkg.devDependencies || {};
-
-    if (Object.keys(deps).length > 0) {
-      md += `### Core Dependencies\n`;
-      for (const [dep, ver] of Object.entries(deps)) {
-        const desc = DEPENDENCY_KNOWLEDGE_BASE[dep] || (dep.startsWith("@types/") ? `TypeScript definitions for ${dep.replace("@types/", "")}.` : "");
-        const descSuffix = desc ? `: ${desc}` : "";
-        md += `- **${dep}** (\`${ver}\`)${descSuffix}\n`;
-      }
-      md += `\n`;
-    }
-
-    if (Object.keys(devDeps).length > 0) {
-      md += `### Development Dependencies\n`;
-      for (const [dep, ver] of Object.entries(devDeps)) {
-        const desc = DEPENDENCY_KNOWLEDGE_BASE[dep] || (dep.startsWith("@types/") ? `TypeScript definitions for ${dep.replace("@types/", "")}.` : "");
-        const descSuffix = desc ? `: ${desc}` : "";
-        md += `- **${dep}** (\`${ver}\`)${descSuffix}\n`;
-      }
-      md += `\n`;
-    }
-  }
-  md += `---\n\n`;
-
-  // 3. Application Routes (if web project)
-  if (analysis.routes && analysis.routes.length > 0) {
-    md += `## 3. Application Routes & Pages\n\n`;
-    md += `| Route | Page File | Component Type | Purpose / Description |\n`;
-    md += `| :--- | :--- | :--- | :--- |\n`;
-    for (const r of analysis.routes) {
-      const cType = r.isClient === "Client Component" ? 'Client Component (`"use client"`)' : r.isClient;
-      md += `| \`${r.route}\` | \`${r.file}\` | ${cType} | ${r.desc} |\n`;
-    }
-    if (analysis.rootLayout) {
-      md += `| *Root Layout* | \`${analysis.rootLayout.file}\` | ${analysis.rootLayout.type} | ${analysis.rootLayout.desc} |\n`;
-    }
-    if (analysis.globalStyles) {
-      md += `| *Global Styles* | \`${analysis.globalStyles.file}\` | ${analysis.globalStyles.type} | ${analysis.globalStyles.desc} |\n`;
-    }
-    md += `\n---\n\n`;
-  }
-
-  // 4. Key Components
-  if (analysis.components && analysis.components.length > 0) {
-    md += `## 4. Key Components & Modules\n\n`;
-    md += `| Component | File Path | Type | Key Exports |\n`;
-    md += `| :--- | :--- | :--- | :--- |\n`;
-    for (const c of analysis.components) {
-      md += `| \`${c.name}\` | \`${c.file}\` | ${c.isClient} | \`${c.exports || c.name}\` |\n`;
-    }
-    md += `\n---\n\n`;
-  }
-
-  // 5. Directory Structure
-  md += `## 5. Key Directory Structure\n\n\`\`\`\n`;
-  md += analysis.treeLines.join("\n") + "\n";
-  md += `\`\`\`\n\n---\n\n`;
-
-  // 6. Available Scripts
-  if (analysis.pkg && analysis.pkg.scripts) {
-    md += `## 6. Available NPM Scripts & Commands\n\n`;
-    md += `| Script | Command | Purpose |\n`;
-    md += `| :--- | :--- | :--- |\n`;
-    for (const [script, cmd] of Object.entries(analysis.pkg.scripts)) {
-      let purpose = "NPM script";
-      if (script === "dev") {
-        purpose = analysis.devPort
-          ? `Starts development server on **port ${analysis.devPort}** with hot reloading`
-          : "Starts development server with hot reloading";
-      } else if (script === "build") {
-        purpose = "Compiles and bundles project for production";
-      } else if (script === "start") {
-        purpose = analysis.devPort
-          ? `Runs built production application on **port ${analysis.devPort}**`
-          : "Runs built production application";
-      } else if (script === "lint") {
-        purpose = "Runs linter to check code style & quality";
-      } else if (script === "test") {
-        purpose = "Runs test suite";
-      }
-      md += `| \`npm run ${script}\` | \`${cmd}\` | ${purpose} |\n`;
-    }
-    md += `\n---\n\n`;
-  }
-
-  // 7. Conventions & Patterns
-  md += `## 7. Architecture Patterns & Code Conventions\n\n`;
-  let convCount = 1;
-  if (analysis.tsconfig && analysis.tsconfig.compilerOptions && analysis.tsconfig.compilerOptions.paths) {
-    md += `${convCount}. **Path Aliasing**: Configured in \`tsconfig.json\`:\n`;
-    for (const [alias, targets] of Object.entries(analysis.tsconfig.compilerOptions.paths)) {
-      md += `   - \`${alias}\` ➔ \`${Array.isArray(targets) ? targets.join(", ") : targets}\`\n`;
-    }
-    convCount++;
-  }
-  if (analysis.routes.some((r) => r.isClient && r.isClient.includes("Server"))) {
-    md += `${convCount}. **React Server & Client Components**: Default components are Server Components. Interactive components use \`"use client"\` directive.\n`;
-    convCount++;
-  }
-  if (analysis.devPort) {
-    md += `${convCount}. **Port Reservation**: Explicitly configured for port **${analysis.devPort}**.\n`;
-    convCount++;
-  }
-  md += `- **Styling**: ${analysis.detectedFrameworks.some((f) => f.includes("Tailwind")) ? "Utility-first styling using Tailwind CSS." : "CSS / styled modules."}\n`;
-  md += `- **Initial Context**: This file is read by Cortex CLI at startup to provide foundational context for every session.\n\n`;
-
-  // 8. Cortex Guidelines
-  md += `## 8. Cortex CLI Engineering Guidelines\n\n`;
-  md += `1. **Verify Builds**: Run relevant build/lint scripts after modifying code to verify that compilation succeeds cleanly.\n`;
-  md += `2. **Surgical Edits**: Use \`edit_file\` for precise modifications matching existing formatting and indentation.\n`;
-  md += `3. **Context Preservation**: Read files thoroughly before modifying to preserve project conventions and architecture.\n`;
-
-  return md;
-}
-
-function generateCortexMd(projectDir, analysis) {
-  const relPath = path.resolve(projectDir);
-  const gitBranch = getGitBranch(projectDir);
-
-  let md = `# cortex.md — Project Memory & Architecture Guide for ${analysis.projectName}\n\n`;
-  md += `> **Generated by Cortex CLI**\n`;
-  md += `> **Project Workspace**: \`${analysis.projectName}\` (\`${relPath}\`)\n`;
-  md += `> *This file contains in-detail project information and is loaded as the default memory for Cortex CLI sessions.*\n\n`;
-  md += `---\n\n`;
-
-  // 1. Executive Summary & Architecture Overview
-  md += `## 1. Executive Summary & Architecture Overview\n\n`;
-  md += `- **Project Name**: \`${analysis.projectName}\`\n`;
-  if (analysis.owner) {
-    md += `- **Owner / Developer**: ${analysis.owner}\n`;
-  }
-  md += `- **Version**: \`${analysis.version}\`\n`;
-  md += `- **Description**: ${analysis.description}\n`;
-  md += `- **Primary Stack**: ${analysis.detectedFrameworks.join(", ") || "Node.js"}\n`;
-  md += `- **Runtime & Environment**: Node.js (${process.platform}-${process.arch})\n`;
-  if (analysis.devPort) {
-    md += `- **Local Dev Port**: \`${analysis.devPort}\` (\`http://localhost:${analysis.devPort}\`)\n`;
-  }
-  if (gitBranch) {
-    md += `- **Git Branch**: \`${gitBranch}\`\n`;
-  }
-  md += `- **Total Source Files**: ${analysis.totalFiles} source files (~${analysis.totalLines.toLocaleString()} lines of code)\n`;
-
-  const extSummary = Object.entries(analysis.extCounts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([ext, count]) => `\`${ext}\` (${count})`)
-    .join(", ");
-  if (extSummary) {
-    md += `- **File Breakdown**: ${extSummary}\n`;
-  }
-  md += `\n---\n\n`;
-
-  // 2. Technology Stack & Dependencies
-  md += `## 2. Technology Stack & Dependencies\n\n`;
-  if (analysis.pkg) {
-    const deps = analysis.pkg.dependencies || {};
-    const devDeps = analysis.pkg.devDependencies || {};
-
-    if (Object.keys(deps).length > 0) {
-      md += `### Core Runtime Dependencies\n`;
-      for (const [dep, ver] of Object.entries(deps)) {
-        const desc = DEPENDENCY_KNOWLEDGE_BASE[dep] || (dep.startsWith("@types/") ? `TypeScript definitions for ${dep.replace("@types/", "")}.` : "");
-        const descSuffix = desc ? `: ${desc}` : "";
-        md += `- **${dep}** (\`${ver}\`)${descSuffix}\n`;
-      }
-      md += `\n`;
-    }
-
-    if (Object.keys(devDeps).length > 0) {
-      md += `### Development & Tooling Dependencies\n`;
-      for (const [dep, ver] of Object.entries(devDeps)) {
-        const desc = DEPENDENCY_KNOWLEDGE_BASE[dep] || (dep.startsWith("@types/") ? `TypeScript definitions for ${dep.replace("@types/", "")}.` : "");
-        const descSuffix = desc ? `: ${desc}` : "";
-        md += `- **${dep}** (\`${ver}\`)${descSuffix}\n`;
-      }
-      md += `\n`;
-    }
-  }
-  md += `---\n\n`;
-
-  // 3. Application Routes & Page Map
-  if (analysis.routes && analysis.routes.length > 0) {
-    const isAppRouter = analysis.routes.some((r) => r.file.includes("app/"));
-    const sectionTitle = isAppRouter ? "Next.js App Router Architecture & Page Map" : "Application Routes & Page Map";
-    md += `## 3. ${sectionTitle}\n\n`;
-    if (isAppRouter) {
-      md += `All application routes are defined inside \`src/app/\` using the Next.js App Router structure:\n\n`;
-    }
-
-    md += `| Route | Page File Path | Component Type | Purpose / Description |\n`;
-    md += `| :--- | :--- | :--- | :--- |\n`;
-    for (const r of analysis.routes) {
-      const cType = r.isClient === "Client Component" ? 'Client Component (`"use client"`)' : r.isClient;
-      md += `| \`${r.route}\` | \`${r.file}\` | ${cType} | ${r.desc} |\n`;
-    }
-    if (analysis.rootLayout) {
-      md += `| *Root Layout* | \`${analysis.rootLayout.file}\` | ${analysis.rootLayout.type} | ${analysis.rootLayout.desc} |\n`;
-    }
-    if (analysis.globalStyles) {
-      md += `| *Global Styles* | \`${analysis.globalStyles.file}\` | ${analysis.globalStyles.type} | ${analysis.globalStyles.desc} |\n`;
-    }
-    md += `\n---\n\n`;
-  }
-
-  // 4. Key Components & Modules
-  if (analysis.components && analysis.components.length > 0) {
-    md += `## 4. Key Components & Modules\n\n`;
-    md += `All reusable UI components reside in \`src/components/\`:\n\n`;
-    md += `| Component | File Path | Type | Key Exports & Purpose |\n`;
-    md += `| :--- | :--- | :--- | :--- |\n`;
-    for (const c of analysis.components) {
-      const compType = c.isClient === "Client" ? 'Client Component (`"use client"`)' : (c.isClient === "Server" ? "Server Component" : c.isClient);
-      md += `| \`${c.name}\` | \`${c.file}\` | ${compType} | ${c.purpose} |\n`;
-    }
-    md += `\n---\n\n`;
-  }
-
-  // 5. Central Data Store (if detected)
-  let sectionIdx = 5;
-  if (analysis.centralDataAnalysis && analysis.centralDataAnalysis.bullets.length > 0) {
-    md += `## ${sectionIdx}. Central Data Store (\`${analysis.centralDataAnalysis.file}\`)\n\n`;
-    md += `The portfolio data layer is centralized in \`${analysis.centralDataAnalysis.file}\`. To update bio, projects, experience, or contact details, modify this single file:\n\n`;
-    for (const b of analysis.centralDataAnalysis.bullets) {
-      md += `${b}\n`;
-    }
-    md += `\n---\n\n`;
-    sectionIdx++;
-  }
-
-  // 6. Directory Structure
-  md += `## ${sectionIdx}. Directory Structure\n\n\`\`\`\n`;
-  md += analysis.treeLines.join("\n") + "\n";
-  md += `\`\`\`\n\n---\n\n`;
-  sectionIdx++;
-
-  // 7. Available Scripts & Commands
-  if (analysis.pkg && analysis.pkg.scripts) {
-    md += `## ${sectionIdx}. Available Scripts & Commands\n\n`;
-    md += `| Script | Command Line | Purpose |\n`;
-    md += `| :--- | :--- | :--- |\n`;
-    for (const [script, cmd] of Object.entries(analysis.pkg.scripts)) {
-      let purpose = "NPM script";
-      if (script === "dev") {
-        purpose = analysis.devPort
-          ? `Starts Next.js development server on **port ${analysis.devPort}** with hot reloading`
-          : "Starts development server with hot reloading";
-      } else if (script === "build") {
-        purpose = "Compiles TypeScript and builds production-optimized bundle";
-      } else if (script === "start") {
-        purpose = analysis.devPort
-          ? `Runs the compiled production application on **port ${analysis.devPort}**`
-          : "Runs built production application";
-      } else if (script === "lint") {
-        purpose = "Executes ESLint to check syntax, imports, and React/Next rules";
-      } else if (script === "test") {
-        purpose = "Executes automated test suites";
-      }
-      md += `| \`npm run ${script}\` | \`${cmd}\` | ${purpose} |\n`;
-    }
-    md += `\n---\n\n`;
-    sectionIdx++;
-  }
-
-  // 8. Architecture Patterns & Code Conventions
-  md += `## ${sectionIdx}. Architecture Patterns & Code Conventions\n\n`;
-  let convCount = 1;
-  if (analysis.tsconfig && analysis.tsconfig.compilerOptions && analysis.tsconfig.compilerOptions.paths) {
-    md += `${convCount}. **Path Aliasing**:\n`;
-    for (const [alias, targets] of Object.entries(analysis.tsconfig.compilerOptions.paths)) {
-      const tgt = Array.isArray(targets) ? targets.join(", ") : targets;
-      md += `   - Configured in \`tsconfig.json\`: \`${alias}\` maps directly to \`${tgt}\`. Always use \`@/components/...\`, \`@/config/...\`, etc.\n`;
-    }
-    convCount++;
-  }
-  if (analysis.routes && analysis.routes.some((r) => r.isClient.includes("Server"))) {
-    md += `${convCount}. **React Server vs Client Components**:\n`;
-    md += `   - By default in Next.js App Router, all pages and components in \`src/app/\` are **Server Components**.\n`;
-    md += `   - Components that require hooks (\`useState\`, \`useEffect\`, \`useRef\`), browser APIs, or event listeners (\`onClick\`, \`onSubmit\`) must declare \`"use client"\` at the very top of the file.\n`;
-    convCount++;
-  }
-  if (analysis.devPort) {
-    md += `${convCount}. **Port Reservation**:\n`;
-    md += `   - The development server is explicitly configured for **port ${analysis.devPort}** (\`-p ${analysis.devPort}\`). Avoid switching to port 3000 to prevent port collisions.\n`;
-    convCount++;
-  }
-  if (analysis.detectedFrameworks.some((f) => f.includes("Tailwind"))) {
-    md += `${convCount}. **Tailwind CSS v4 Usage**:\n`;
-    md += `   - Uses modern utility classes directly in \`className\`. No complex config overrides unless necessary.\n`;
-    convCount++;
-  }
-  if (analysis.centralDataAnalysis) {
-    md += `${convCount}. **Data Centralization**:\n`;
-    md += `   - Do not hardcode profile data, links, or project descriptions directly in page components. Keep all content in \`${analysis.centralDataAnalysis.file}\` so updates remain modular and maintainable.\n`;
-    convCount++;
-  }
-  md += `\n---\n\n`;
-  sectionIdx++;
-
-  // 9. Cortex CLI Engineering Guidelines
-  md += `## ${sectionIdx}. Cortex CLI Engineering Guidelines\n\n`;
-  md += `1. **Verify Builds**: Run \`npm run build\` or \`npm run lint\` after modifying TypeScript or React files to guarantee zero build errors.\n`;
-  md += `2. **Surgical Edits**: Use \`edit_file\` for precise modifications matching existing formatting and indentation.\n`;
-  md += `3. **Context Preservation**: Read target files completely before making adjustments to protect existing props, types, and imports.\n`;
-  md += `4. **Non-Destructive Workflow**: Preserve existing component comments and styling tokens.\n`;
-
-  return md;
 }
 
 function loadProjectMemory(cwd = WORKING_DIR) {
@@ -1551,39 +549,63 @@ function loadProjectMemory(cwd = WORKING_DIR) {
   };
 }
 
+function replaceTextFile(output, content) {
+  const temp = path.join(path.dirname(output), `.cortex-${randomUUID()}.tmp`);
+  try {
+    fs.writeFileSync(temp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    fs.renameSync(temp, output);
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp);
+  }
+}
+
+function writeProjectGuide(projectDir, filename, replace) {
+  const analysis = analyzeProjectForInit(projectDir);
+  const title = filename.toLowerCase() === "cortex.md" ? "project guide" : "project scan";
+  const content = generateProjectGuide(analysis, title);
+  const output = path.join(projectDir, filename);
+  if (replace) replaceTextFile(output, content);
+  else fs.writeFileSync(output, content, { encoding: "utf8", flag: "wx" });
+  return { analysis, output };
+}
+
+function scanProject({ replace = true, quiet = false } = {}) {
+  if (!replace && loadProjectMemory(WORKING_DIR)?.info) return true;
+  try {
+    const { analysis, output } = writeProjectGuide(WORKING_DIR, "information.md", replace);
+    refreshProjectContext();
+    if (!quiet) {
+      console.log(`\n${THEME.success}✔ Wrote ${output} from ${analysis.files.length} inspected text files.${THEME.reset}`);
+      if (loadProjectMemory(WORKING_DIR)?.cortex) {
+        console.log(`${THEME.dim}View the scan with /info. Project memory comes from /memory.${THEME.reset}\n`);
+      }
+    }
+    return true;
+  } catch (err) {
+    if (!quiet) console.error(`\n${THEME.error}Project scan failed: ${err.message}${THEME.reset}\n`);
+    return false;
+  }
+}
+
 async function runFirstTimeOnboardingIfNeeded(force = false) {
   const setup = loadSetupConfig();
   const hasEnvDir = !!(envConfig.workingDir && fs.existsSync(envConfig.workingDir));
-  const isFirstTime = (!setup || !setup.configured) && !hasEnvDir;
+  const isFirstTime = (!setup || !setup.configured) && !hasEnvDir && !projectDirectoryFlag;
 
   if (!isFirstTime && !force) {
-    // If already configured or declared in .env, ensure information.md exists for WORKING_DIR
-    const infoPath = path.join(WORKING_DIR, "information.md");
-    if (!fs.existsSync(infoPath)) {
-      try {
-        const analysis = analyzeProjectCodebase(WORKING_DIR);
-        const md = generateInformationMd(WORKING_DIR, analysis);
-        fs.writeFileSync(infoPath, md, "utf8");
-        resetHistory();
-      } catch {}
-    }
+    scanProject({ replace: false, quiet: true });
     return;
   }
 
-  // If not interactive TTY and not forced, perform silent default init
-  if (!process.stdin.isTTY && !force) {
-    try {
-      const analysis = analyzeProjectCodebase(WORKING_DIR);
-      const md = generateInformationMd(WORKING_DIR, analysis);
-      fs.writeFileSync(path.join(WORKING_DIR, "information.md"), md, "utf8");
+  if (!process.stdin.isTTY) {
+    if (scanProject({ replace: false, quiet: !force })) {
       saveSetupConfig({
         configured: true,
         projectDir: WORKING_DIR,
         configuredAt: Date.now(),
         lastScanAt: Date.now()
       });
-      resetHistory();
-    } catch {}
+    }
     return;
   }
 
@@ -1602,8 +624,7 @@ async function runFirstTimeOnboardingIfNeeded(force = false) {
   console.log(`  ${THEME.cyan}Active Model:${THEME.reset} ${MODEL} ${THEME.dim}(effort: ${REASONING_EFFORT})${THEME.reset}`);
 
   if (API_KEY) {
-    const masked = API_KEY.slice(0, 12) + "..." + API_KEY.slice(-4);
-    console.log(`  ${THEME.cyan}API Key:${THEME.reset}      ${THEME.success}✔ Detected${THEME.reset} ${THEME.dim}(${masked})${THEME.reset}\n`);
+    console.log(`  ${THEME.cyan}API Key:${THEME.reset}      ${THEME.success}✔ Configured${THEME.reset}\n`);
   } else {
     console.log(`  ${THEME.cyan}API Key:${THEME.reset}      ${THEME.warning}⚠️ Missing OPENAI_API_KEY${THEME.reset}`);
     const enteredKey = await askConsoleQuestion(`  ${THEME.bold}Enter your FreeLLMAPI / OpenAI API key${THEME.reset} (or press Enter to skip): `);
@@ -1643,14 +664,13 @@ async function runFirstTimeOnboardingIfNeeded(force = false) {
     });
     console.log(`    ${THEME.cyan}[${candidates.length + 1}]${THEME.reset} . ${THEME.dim}(Current directory: ${process.cwd()})${THEME.reset}`);
 
-    const folderAnswer = await askConsoleQuestion(`\n  ${THEME.bold}Choose an option (1-${candidates.length + 1}) or enter custom path [default: 1]: ${THEME.reset}`);
+    const folderAnswer = await askConsoleQuestion(`\n  ${THEME.bold}Choose an option (1-${candidates.length + 1}) or enter a path [default: ${WORKING_DIR}]: ${THEME.reset}`);
+    if (folderAnswer === null) return;
     const trimmedAns = folderAnswer.trim();
 
-    if (!trimmedAns) {
-      chosenTargetDir = candidates[0].path;
-    } else {
-      const num = parseInt(trimmedAns, 10);
-      if (!isNaN(num) && num >= 1 && num <= candidates.length) {
+    if (trimmedAns) {
+      const num = Number(trimmedAns);
+      if (Number.isInteger(num) && num >= 1 && num <= candidates.length) {
         chosenTargetDir = candidates[num - 1].path;
       } else if (num === candidates.length + 1) {
         chosenTargetDir = process.cwd();
@@ -1659,68 +679,48 @@ async function runFirstTimeOnboardingIfNeeded(force = false) {
       }
     }
   } else {
-    const folderAnswer = await askConsoleQuestion(`\n  ${THEME.bold}Enter project folder path [default: . (${process.cwd()})]: ${THEME.reset}`);
+    const folderAnswer = await askConsoleQuestion(`\n  ${THEME.bold}Enter project folder path [default: ${WORKING_DIR}]: ${THEME.reset}`);
+    if (folderAnswer === null) return;
     if (folderAnswer.trim()) {
       chosenTargetDir = path.resolve(process.cwd(), folderAnswer.trim());
-    } else {
-      chosenTargetDir = process.cwd();
     }
   }
 
   // Ensure directory exists
   if (!fs.existsSync(chosenTargetDir)) {
     const createAns = await askConsoleQuestion(`  Directory "${chosenTargetDir}" does not exist. Create it? [Y/n]: `);
-    const shouldCreate = (createAns || "y").trim().toLowerCase() !== "n";
+    const shouldCreate = createAns !== null && (createAns || "y").trim().toLowerCase() !== "n";
     if (shouldCreate) {
       try {
         fs.mkdirSync(chosenTargetDir, { recursive: true });
         console.log(`  ${THEME.success}✔ Created directory:${THEME.reset} ${chosenTargetDir}`);
       } catch (err) {
         console.log(`  ${THEME.error}❌ Could not create directory: ${err.message}${THEME.reset}`);
-        chosenTargetDir = process.cwd();
+        return;
       }
     } else {
-      chosenTargetDir = process.cwd();
+      return;
     }
+  }
+  if (!fs.statSync(chosenTargetDir).isDirectory()) {
+    console.error(`Project path is not a directory: ${chosenTargetDir}`);
+    return;
   }
 
   WORKING_DIR = chosenTargetDir;
   console.log(`  ${THEME.success}✔ Active project folder set to:${THEME.reset} ${THEME.bold}${WORKING_DIR}${THEME.reset}\n`);
 
-  // Step 3: Deep File Inspection & information.md Generation
-  console.log(`${THEME.brand}Step 3: Deep Project File Inspection & Knowledge Base${THEME.reset}`);
-  console.log(`  ${THEME.dim}Scanning and carefully inspecting all project files...${THEME.reset}`);
-
-  try {
-    const analysis = analyzeProjectCodebase(WORKING_DIR);
-    const infoContent = generateInformationMd(WORKING_DIR, analysis);
-    const infoPath = path.join(WORKING_DIR, "information.md");
-
-    fs.writeFileSync(infoPath, infoContent, "utf8");
-
-    console.log(`  ${THEME.success}✔ Inspected ${analysis.totalFiles} files (${analysis.totalLines.toLocaleString()} lines of code).${THEME.reset}`);
-    if (analysis.detectedFrameworks.length > 0) {
-      console.log(`  ${THEME.success}✔ Detected Stack:${THEME.reset} ${THEME.cyan}${analysis.detectedFrameworks.join(", ")}${THEME.reset}`);
-    }
-    if (analysis.routes.length > 0) {
-      console.log(`  ${THEME.success}✔ Mapped Routes:${THEME.reset} ${analysis.routes.map((r) => r.route).join(", ")}`);
-    }
-    console.log(`  ${THEME.success}✔ Created foundational context file:${THEME.reset} ${THEME.bold}${infoPath}${THEME.reset}`);
-    console.log(`  ${THEME.dim}This file will automatically provide architectural context for all new sessions.${THEME.reset}\n`);
-  } catch (err) {
-    console.log(`  ${THEME.error}❌ Error during project analysis: ${err.message}${THEME.reset}\n`);
-  }
+  const scanned = scanProject({ replace: false });
 
   // Save Setup Configuration
   saveSetupConfig({
     configured: true,
     projectDir: WORKING_DIR,
     configuredAt: Date.now(),
-    lastScanAt: Date.now()
+    lastScanAt: scanned ? Date.now() : null
   });
 
-  // Reload history context with new information.md
-  resetHistory();
+  refreshProjectContext();
 
   console.log(`${THEME.success}${THEME.bold}✨ Project setup complete! Starting Cortex CLI session...${THEME.reset}\n`);
 }
@@ -1732,6 +732,24 @@ function resolvePath(filePath, base = WORKING_DIR) {
   return path.isAbsolute(filePath) ? path.normalize(filePath) : path.resolve(base, filePath);
 }
 
+function isWithinDirectory(filePath, directory) {
+  const relative = path.relative(directory, filePath);
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function escapeRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function needsReadConfirmation(filePath) {
+  const root = fs.realpathSync(WORKING_DIR);
+  const resolved = fs.existsSync(filePath) ? fs.realpathSync(filePath) : filePath;
+  const privatePath = (target) => isPrivateFile(path.basename(target)) ||
+    path.relative(root, target).split(path.sep).some((part) =>
+      [".ssh", ".aws", ".config", ".session", ".sessions", ".git"].includes(part.toLowerCase()));
+  return !isWithinDirectory(resolved, root) || privatePath(resolved) || privatePath(filePath);
+}
+
 function toolReadFile(params) {
   try {
     const fullPath = resolvePath(params.path);
@@ -1739,23 +757,27 @@ function toolReadFile(params) {
       return { success: false, error: `File not found: ${params.path}` };
     }
     const stat = fs.statSync(fullPath);
-    if (stat.isDirectory()) {
-      return { success: false, error: `Target is a directory, not a file: ${params.path}` };
+    if (!stat.isFile() || stat.size > 4 * 1024 * 1024) {
+      return { success: false, error: `Expected a regular text file of at most 4 MiB: ${params.path}` };
     }
 
     const raw = fs.readFileSync(fullPath, "utf8");
+    if (raw.includes("\0")) return { success: false, error: `Cannot read binary file as text: ${params.path}` };
     const allLines = raw.split(/\r?\n/);
     const totalLines = allLines.length;
 
-    const start = params.start_line ? Math.max(1, parseInt(params.start_line)) : 1;
-    const end = params.end_line ? Math.min(totalLines, parseInt(params.end_line)) : totalLines;
+    const start = params.start_line === undefined ? 1 : Number(params.start_line);
+    const end = params.end_line === undefined ? totalLines : Number(params.end_line);
+    if (!Number.isInteger(start) || start < 1 || !Number.isInteger(end) || end < 1) {
+      return { success: false, error: "start_line and end_line must be positive integers." };
+    }
 
-    if (start > end) {
-      return { success: false, error: `start_line (${start}) cannot be greater than end_line (${end})` };
+    if (start > end || start > totalLines) {
+      return { success: false, error: `Invalid line range: start_line ${start}, end_line ${end}, file has ${totalLines} lines.` };
     }
 
     const MAX_LINES = 600;
-    const effectiveEnd = Math.min(end, start + MAX_LINES - 1);
+    const effectiveEnd = Math.min(end, totalLines, start + MAX_LINES - 1);
     const selected = allLines.slice(start - 1, effectiveEnd);
 
     const formatted = selected.map((line, idx) => {
@@ -1775,7 +797,7 @@ function toolReadFile(params) {
       total_lines: totalLines,
       start_line: start,
       end_line: effectiveEnd,
-      content: formatted,
+      content: truncateText(formatted, 48000),
       bytes: stat.size,
       summary
     };
@@ -1823,29 +845,18 @@ function toolEditFile(params) {
       return { success: false, error: "Target string cannot be empty." };
     }
 
-    let finalContent = content;
-    let targetIndex = content.indexOf(target);
-
-    if (targetIndex !== -1) {
-      finalContent = content.slice(0, targetIndex) + replacement + content.slice(targetIndex + target.length);
-    } else {
-      // Line-ending normalization fallback (CRLF vs LF)
-      const normContent = content.replace(/\r\n/g, "\n");
-      const normTarget = target.replace(/\r\n/g, "\n");
-      const normIndex = normContent.indexOf(normTarget);
-
-      if (normIndex === -1) {
-        return {
-          success: false,
-          error: `Target text not found in ${params.path}. Please verify indentation, whitespace, and exact match.`
-        };
-      }
-
-      const isCRLF = content.includes("\r\n");
-      const normReplacement = replacement.replace(/\r\n/g, "\n");
-      const replaced = normContent.slice(0, normIndex) + normReplacement + normContent.slice(normIndex + normTarget.length);
-      finalContent = isCRLF ? replaced.replace(/\n/g, "\r\n") : replaced;
+    const targetPattern = new RegExp(target.split(/\r?\n/).map(escapeRegex).join("\\r?\\n"), "g");
+    const match = targetPattern.exec(content);
+    if (!match) {
+      return { success: false, error: `Target text not found in ${params.path}. Verify indentation and whitespace.` };
     }
+    targetPattern.lastIndex = match.index + 1;
+    if (targetPattern.test(content)) {
+      return { success: false, error: `Target text occurs more than once in ${params.path}. Provide a larger unique block.` };
+    }
+    const lineEnding = match[0].match(/\r?\n/)?.[0] ?? content.match(/\r?\n/)?.[0];
+    const updated = lineEnding ? replacement.replace(/\r?\n/g, lineEnding) : replacement;
+    const finalContent = content.slice(0, match.index) + updated + content.slice(match.index + match[0].length);
 
     fs.writeFileSync(fullPath, finalContent, "utf8");
     const relPath = path.relative(WORKING_DIR, fullPath) || path.basename(fullPath);
@@ -1891,7 +902,10 @@ function toolListDirectory(params) {
     }
 
     const recursive = Boolean(params.recursive);
-    const maxDepth = params.max_depth ? parseInt(params.max_depth) : 2;
+    const maxDepth = params.max_depth ?? 2;
+    if (!Number.isInteger(maxDepth) || maxDepth < 1 || maxDepth > 20) {
+      return { success: false, error: "max_depth must be an integer from 1 to 20." };
+    }
     const ignoreList = new Set([
       "node_modules", ".git", ".next", "dist", "build", ".cache",
       ".gemini", "coverage", "__pycache__", "venv", ".idea", ".vscode",
@@ -1914,13 +928,15 @@ function toolListDirectory(params) {
           if (recursive && depth < maxDepth) {
             scan(full, depth + 1);
           }
-        } else {
+        } else if (entry.isFile()) {
           let sizeStr = "";
           try {
             const stat = fs.statSync(full);
             sizeStr = formatBytes(stat.size);
           } catch {}
           results.push(`[FILE] ${rel} ${sizeStr ? `(${sizeStr})` : ""}`);
+        } else if (entry.isSymbolicLink()) {
+          results.push(`[LINK] ${rel}`);
         }
       }
     }
@@ -1942,14 +958,18 @@ function toolSearchFiles(params) {
   try {
     const searchRoot = params.path ? resolvePath(params.path) : WORKING_DIR;
     const pattern = params.pattern;
-    const fileFilter = params.file_pattern ? new RegExp(params.file_pattern.replace(/\*/g, ".*")) : null;
+    const escapedFilter = params.file_pattern && escapeRegex(params.file_pattern);
+    const fileFilter = escapedFilter ? new RegExp(`^${escapedFilter.replace(/\\\*/g, ".*").replace(/\\\?/g, ".")}$`) : null;
 
     if (!pattern) return { success: false, error: "Search pattern is required." };
+    if (!fs.statSync(searchRoot, { throwIfNoEntry: false })?.isDirectory()) {
+      return { success: false, error: `Search directory does not exist: ${params.path || "."}` };
+    }
 
     const regex = new RegExp(pattern, "i");
     const matches = [];
     const ignoreList = new Set([
-      "node_modules", ".git", ".next", "dist", "build", ".cache",
+      "node_modules", ".git", ".next", "dist", "build", ".cache", ".config", ".aws", ".ssh",
       ".gemini", "coverage", "__pycache__", "venv", ".session", ".sessions"
     ]);
 
@@ -1964,20 +984,23 @@ function toolSearchFiles(params) {
 
       for (const entry of entries) {
         if (matches.length >= 50) break;
-        if (ignoreList.has(entry.name)) continue;
+        if (ignoreList.has(entry.name.toLowerCase())) continue;
         const full = path.join(dir, entry.name);
 
         if (entry.isDirectory()) {
           searchDir(full, depth + 1);
         } else if (entry.isFile()) {
+          if (isPrivateFile(entry.name)) continue;
           if (fileFilter && !fileFilter.test(entry.name)) continue;
           try {
+            if (fs.statSync(full).size > 1024 * 1024) continue;
             const content = fs.readFileSync(full, "utf8");
+            if (content.includes("\0")) continue;
             const lines = content.split(/\r?\n/);
             for (let i = 0; i < lines.length; i++) {
               if (regex.test(lines[i])) {
                 const rel = path.relative(WORKING_DIR, full);
-                matches.push(`${rel}:${i + 1}: ${lines[i].trim()}`);
+                matches.push(`${rel}:${i + 1}: ${truncateText(lines[i].trim(), 500)}`);
                 if (matches.length >= 50) break;
               }
             }
@@ -2005,19 +1028,34 @@ function toolRunCommand(params) {
   return new Promise((resolve) => {
     const cmd = params.command;
     const cwd = params.cwd ? resolvePath(params.cwd) : WORKING_DIR;
-    const timeout = params.timeout_ms ? parseInt(params.timeout_ms) : 120000;
+    const timeout = params.timeout_ms ?? 120000;
+    if (typeof cmd !== "string" || !cmd.trim() || !Number.isInteger(timeout) || timeout < 1 || timeout > 600000) {
+      resolve({ success: false, error: "Provide a command and a timeout between 1 and 600000 milliseconds." });
+      return;
+    }
 
     const isWin = process.platform === "win32";
     const shell = isWin ? "powershell.exe" : "/bin/bash";
+    let shellArgs = ["-c", cmd];
+    if (isWin) {
+      const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(\$false)
+\$global:LASTEXITCODE = \$null
+${cmd}
+if (\$?) { exit 0 }
+if (\$null -ne \$LASTEXITCODE) { exit \$LASTEXITCODE }
+exit 1`;
+      shellArgs = ["-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text",
+        "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+    }
 
     const startTime = Date.now();
 
     try {
-      activeChildProcess = exec(cmd, {
+      activeChildProcess = execFile(shell, shellArgs, {
         cwd,
         timeout,
-        maxBuffer: 10 * 1024 * 1024,
-        shell
+        maxBuffer: 1024 * 1024,
+        windowsHide: true
       }, (error, stdout, stderr) => {
         activeChildProcess = null;
         const elapsedMs = Date.now() - startTime;
@@ -2036,6 +1074,7 @@ function toolRunCommand(params) {
           elapsed_ms: elapsedMs,
           stdout: finalOut,
           stderr: finalErr,
+          ...(error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? { error: "Command exceeded the output buffer." } : {}),
           timed_out: error ? !!error.killed : false
         });
       });
@@ -2057,9 +1096,17 @@ function toolDeleteFile(params) {
     if (fullPath === root || fullPath === path.resolve(root, "Windows") || fullPath === path.resolve(root, "System32")) {
       return { success: false, error: "Refusing to delete critical system directory." };
     }
+    if (isWithinDirectory(WORKING_DIR, fullPath)) {
+      return { success: false, error: "Refusing to delete the active project directory or one of its parent directories." };
+    }
 
-    const stat = fs.statSync(fullPath);
+    const stat = fs.lstatSync(fullPath);
     if (stat.isDirectory()) {
+      const resolvedProject = fs.realpathSync(WORKING_DIR);
+      const resolvedTarget = fs.realpathSync(fullPath);
+      if (!isWithinDirectory(resolvedTarget, resolvedProject) || isWithinDirectory(resolvedProject, resolvedTarget)) {
+        return { success: false, error: "Recursive deletion requires a directory inside the active project." };
+      }
       fs.rmSync(fullPath, { recursive: true, force: true });
     } else {
       fs.unlinkSync(fullPath);
@@ -2238,36 +1285,43 @@ function renderVisualDiff(filePath, oldText, newText) {
 
 async function promptToolConfirmation(toolName, summary) {
   if (AUTO_APPROVE) return true;
+  if (!process.stdin.isTTY) {
+    console.log(`\n${THEME.warning}Tool action requires confirmation: ${toolName} (${summary}). Use --auto-approve for unattended runs.${THEME.reset}`);
+    return false;
+  }
 
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
-
-  return new Promise((resolve) => {
-    rl.question(
-      `\n${THEME.warning}● Confirm Tool Action:${THEME.reset} ${THEME.bold}${toolName}${THEME.reset} ${THEME.dim}(${summary})${THEME.reset}\n  ${THEME.brand}Execute?${THEME.reset} [y]es / [n]o / [a]lways: `,
-      (ans) => {
-        rl.close();
-        const choice = (ans || "y").trim().toLowerCase();
-        if (choice === "a" || choice === "always") {
-          AUTO_APPROVE = true;
-          console.log(`  ${THEME.cyan}✔ Auto-approve enabled for this session.${THEME.reset}`);
-          resolve(true);
-        } else if (choice === "y" || choice === "yes" || choice === "") {
-          resolve(true);
-        } else {
-          console.log(`  ${THEME.error}✖ Tool action rejected by user.${THEME.reset}`);
-          resolve(false);
-        }
-      }
-    );
-  });
+  const answer = await askConsoleQuestion(
+    `\n${THEME.warning}● Confirm Tool Action:${THEME.reset} ${THEME.bold}${toolName}${THEME.reset} ${THEME.dim}(${summary})${THEME.reset}\n  ${THEME.brand}Execute?${THEME.reset} [y]es / [n]o / [a]lways: `
+  );
+  const choice = answer?.trim().toLowerCase();
+  if (choice === "a" || choice === "always") {
+    AUTO_APPROVE = true;
+    console.log(`  ${THEME.cyan}✔ Auto-approve enabled for this session.${THEME.reset}`);
+    return true;
+  }
+  if (choice === "y" || choice === "yes") return true;
+  console.log(`  ${THEME.error}✖ Tool action rejected by user.${THEME.reset}`);
+  return false;
 }
 
 async function executeTool(name, params) {
+  const schema = TOOLS_DEFINITIONS.find((tool) => tool.function.name === name)?.function.parameters;
+  if (!schema) return { success: false, error: `Unknown tool: ${name}` };
+  for (const key of schema.required || []) {
+    if (!Object.hasOwn(params, key)) return { success: false, error: `Missing required argument: ${key}` };
+  }
+  for (const [key, { type }] of Object.entries(schema.properties)) {
+    if (!Object.hasOwn(params, key)) continue;
+    const valid = type === "integer" ? Number.isSafeInteger(params[key]) : typeof params[key] === type;
+    if (!valid) return { success: false, error: `Argument "${key}" must be of type ${type}.` };
+  }
   switch (name) {
     case "read_file": {
+      const fullPath = resolvePath(params.path);
+      if (needsReadConfirmation(fullPath)) {
+        const isConfirmed = await promptToolConfirmation("read_file", `Sensitive or external path: ${params.path}`);
+        if (!isConfirmed) return { success: false, error: "Sensitive file read cancelled by user." };
+      }
       console.log(`\n${THEME.brand}● Read file${THEME.reset} ${THEME.bold}${params.path}${THEME.reset}`);
       const res = toolReadFile(params);
       if (res.success) {
@@ -2339,6 +1393,10 @@ async function executeTool(name, params) {
     }
 
     case "search_files": {
+      const root = resolvePath(params.path || ".");
+      if (needsReadConfirmation(root) && !await promptToolConfirmation(name, `Sensitive or external path: ${root}`)) {
+        return { success: false, error: "Sensitive directory search cancelled by user." };
+      }
       console.log(`\n${THEME.brand}● Search files${THEME.reset} ${THEME.cyan}"${params.pattern}"${THEME.reset}`);
       const res = toolSearchFiles(params);
       if (res.success) {
@@ -2369,7 +1427,7 @@ async function executeTool(name, params) {
           const preview = lines.slice(0, 6).map(l => `  ${THEME.dim}│${THEME.reset} ${THEME.error}${l}${THEME.reset}`).join("\n");
           console.log(preview);
         }
-        console.log(`  ${THEME.dim}└─ ${THEME.error}✖ Failed with exit code ${res.exit_code}${THEME.reset}`);
+        console.log(`  ${THEME.dim}└─ ${THEME.error}✖ ${res.error || `Failed with exit code ${res.exit_code}`}${THEME.reset}`);
       }
       return res;
     }
@@ -2392,36 +1450,6 @@ async function executeTool(name, params) {
     default:
       return { success: false, error: `Unknown tool: ${name}` };
   }
-}
-
-function detectMarkdownToolCalls(text) {
-  const toolNames = ["read_file", "write_file", "edit_file", "append_file", "list_directory", "search_files", "run_command", "delete_file"];
-  const matches = [];
-  const regex = /(?:```|~~~)(?:json|tool|action|function)?\s*([\s\S]*?)(?:```|~~~)/g;
-  let match;
-  while ((match = regex.exec(text)) !== null) {
-    const raw = match[1].trim();
-    try {
-      const obj = JSON.parse(raw);
-      const name = obj.tool || obj.action || obj.function || obj.name;
-      if (name && toolNames.includes(name)) {
-        const toolArgs = obj.args || obj.arguments || obj.parameters || obj;
-        delete toolArgs.tool;
-        delete toolArgs.action;
-        delete toolArgs.function;
-        delete toolArgs.name;
-        matches.push({
-          id: `text_call_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-          type: "function",
-          function: {
-            name,
-            arguments: JSON.stringify(toolArgs)
-          }
-        });
-      }
-    } catch {}
-  }
-  return matches;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2455,7 +1483,7 @@ PROJECT MEMORY & GUIDELINES (${projectMemory.cortex.file}):
 ══════════════════════════════════════════════════════════════
 ${projectMemory.cortex.content}\n`;
     }
-    if (projectMemory.info) {
+    if (projectMemory.info && !projectMemory.cortex) {
       prompt += `\n══════════════════════════════════════════════════════════════
 FOUNDATIONAL PROJECT CONTEXT (${projectMemory.info.file}):
 ══════════════════════════════════════════════════════════════
@@ -2473,21 +1501,63 @@ const history = [
   }
 ];
 
+function refreshProjectContext() {
+  history[0] = { role: "system", content: buildSystemPrompt() };
+}
+
 function resetHistory() {
-  history.length = 0;
-  history.push({
-    role: "system",
-    content: buildSystemPrompt()
-  });
+  history.length = 1;
+  refreshProjectContext();
 }
 
 // ─────────────────────────────────────────────────────────────
 // 8b. Session Persistence & Continuity
 // ─────────────────────────────────────────────────────────────
-let currentSessionId = `session_${Date.now()}`;
+function createSessionId() {
+  return `session_${Date.now()}_${randomUUID().slice(0, 8)}`;
+}
+
+function isSessionId(id) {
+  return typeof id === "string" && /^session_[a-zA-Z0-9_-]+$/.test(id);
+}
+
+function readSavedSession(directory, filename) {
+  try {
+    const file = path.join(directory, filename);
+    if (!fs.lstatSync(file).isFile()) return null;
+    const session = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (isSessionId(session?.id) && filename === `${session.id}.json` && Array.isArray(session.history)) {
+      if (typeof session.title !== "string") session.title = session.id;
+      session.history = session.history.filter((message) => ["system", "user", "assistant", "tool"].includes(message?.role));
+      return session;
+    }
+  } catch {}
+  return null;
+}
+
+let currentSessionId = createSessionId();
 let currentSessionTitle = "New Session";
 let currentSessionCreatedAt = Date.now();
 let isCustomNamed = false;
+let usage = { reportedTokens: 0, reportedRequests: 0, requests: 0 };
+
+function recordUsage(providerUsage) {
+  usage.requests++;
+  const total = providerUsage?.total_tokens;
+  if (Number.isSafeInteger(total) && total >= 0) {
+    usage.reportedRequests++;
+    usage.reportedTokens += total;
+  }
+}
+
+function beginNewSession() {
+  currentSessionId = createSessionId();
+  currentSessionTitle = "New Session";
+  currentSessionCreatedAt = Date.now();
+  isCustomNamed = false;
+  usage = { reportedTokens: 0, reportedRequests: 0, requests: 0 };
+  resetHistory();
+}
 
 function formatTimeAgo(timestamp) {
   if (!timestamp) return "recently";
@@ -2501,15 +1571,14 @@ function formatTimeAgo(timestamp) {
   return `${days}d ago`;
 }
 
-function saveCurrentSession() {
+function saveCurrentSession(allowEmpty = false) {
   try {
-    ensureSessionsDir();
     const userOrAssistantMessages = history.filter((m) => m && m.role !== "system");
-    if (!isCustomNamed && userOrAssistantMessages.length === 0) return;
+    if (!allowEmpty && !isCustomNamed && userOrAssistantMessages.length === 0) return true;
 
     if (!isCustomNamed && (!currentSessionTitle || currentSessionTitle === "New Session")) {
       const firstUser = userOrAssistantMessages.find((m) => m.role === "user");
-      if (firstUser && firstUser.content) {
+      if (typeof firstUser?.content === "string" && firstUser.content) {
         currentSessionTitle = firstUser.content.replace(/\r?\n/g, " ").trim().slice(0, 45);
         if (firstUser.content.length > 45) currentSessionTitle += "...";
       }
@@ -2523,33 +1592,32 @@ function saveCurrentSession() {
       updatedAt: Date.now(),
       workingDir: WORKING_DIR,
       model: MODEL,
+      usage,
       history
     };
 
     const sessionsDir = getSessionsDir(WORKING_DIR);
     ensureSessionsDir(sessionsDir);
     const filePath = path.join(sessionsDir, `${currentSessionId}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(sessionData, null, 2), "utf8");
+    replaceTextFile(filePath, JSON.stringify(sessionData, null, 2));
 
     const latestPath = path.join(sessionsDir, "latest.json");
-    fs.writeFileSync(latestPath, JSON.stringify({ id: currentSessionId, title: currentSessionTitle, updatedAt: Date.now() }, null, 2), "utf8");
-  } catch {}
+    replaceTextFile(latestPath, JSON.stringify({ id: currentSessionId, title: currentSessionTitle, updatedAt: sessionData.updatedAt }, null, 2));
+    return true;
+  } catch (err) {
+    console.error(`Could not save session: ${err.message}`);
+    return false;
+  }
 }
 
 function getSavedSessionsList(targetDir = WORKING_DIR) {
   const sessionsDir = getSessionsDir(targetDir);
-  ensureSessionsDir(sessionsDir);
   try {
     const files = fs.readdirSync(sessionsDir).filter((f) => f.startsWith("session_") && f.endsWith(".json"));
     const list = [];
-    for (const f of files) {
-      try {
-        const raw = fs.readFileSync(path.join(sessionsDir, f), "utf8");
-        const data = JSON.parse(raw);
-        if (data && data.id && Array.isArray(data.history)) {
-          list.push(data);
-        }
-      } catch {}
+    for (const file of files) {
+      const session = readSavedSession(sessionsDir, file);
+      if (session) list.push(session);
     }
     list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     return list;
@@ -2564,15 +1632,9 @@ function getLatestSession(targetDir = WORKING_DIR) {
   if (fs.existsSync(latestPath)) {
     try {
       const info = JSON.parse(fs.readFileSync(latestPath, "utf8"));
-      if (info && info.id) {
-        const sessionFile = path.join(sessionsDir, `${info.id}.json`);
-        if (fs.existsSync(sessionFile)) {
-          const raw = fs.readFileSync(sessionFile, "utf8");
-          const data = JSON.parse(raw);
-          if (data && data.id && Array.isArray(data.history)) {
-            return data;
-          }
-        }
+      if (isSessionId(info?.id)) {
+        const session = readSavedSession(sessionsDir, `${info.id}.json`);
+        if (session) return session;
       }
     } catch {}
   }
@@ -2595,6 +1657,9 @@ function findSessionByNameOrId(identifier, targetDir = WORKING_DIR) {
   const list = getSavedSessionsList(targetDir);
   const raw = identifier.trim().replace(/^["']|["']$/g, "").trim().replace(/^--/, "");
   const query = raw.toLowerCase();
+  if (!query) return null;
+  const exactId = list.find((session) => session.id.toLowerCase() === query);
+  if (exactId) return exactId;
   const queryHyphenated = query.replace(/\s+/g, "-");
   const querySpaced = query.replace(/-/g, " ");
 
@@ -2604,10 +1669,6 @@ function findSessionByNameOrId(identifier, targetDir = WORKING_DIR) {
     const t = s.title.trim().toLowerCase();
     return t === query || t === queryHyphenated || t === querySpaced;
   });
-  if (found) return found;
-
-  // 2. Exact match on ID
-  found = list.find((s) => s.id && s.id.toLowerCase() === query);
   if (found) return found;
 
   // 3. Title starts with or contains query
@@ -2643,7 +1704,7 @@ function renameSession(newName, targetId = null) {
   if (!targetId || targetId === currentSessionId || targetId === currentSessionTitle) {
     currentSessionTitle = cleanName;
     isCustomNamed = true;
-    saveCurrentSession();
+    if (!saveCurrentSession()) return { success: false, error: "Session name could not be saved to disk." };
     return { success: true, title: cleanName, id: currentSessionId };
   }
 
@@ -2661,7 +1722,7 @@ function renameSession(newName, targetId = null) {
     const sessionsDir = getSessionsDir(WORKING_DIR);
     ensureSessionsDir(sessionsDir);
     const filePath = path.join(sessionsDir, `${target.id}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(target, null, 2), "utf8");
+    replaceTextFile(filePath, JSON.stringify(target, null, 2));
     return { success: true, title: cleanName, id: target.id };
   } catch (err) {
     return { success: false, error: err.message };
@@ -2671,10 +1732,11 @@ function renameSession(newName, targetId = null) {
 function loadSession(targetSession) {
   if (!targetSession || !Array.isArray(targetSession.history)) return false;
 
-  currentSessionId = targetSession.id || `session_${Date.now()}`;
+  currentSessionId = targetSession.id;
   currentSessionTitle = targetSession.title || "Resumed Session";
   currentSessionCreatedAt = targetSession.createdAt || Date.now();
   isCustomNamed = Boolean(targetSession.customNamed || (targetSession.title && targetSession.title !== "New Session"));
+  usage = { reportedTokens: 0, reportedRequests: 0, requests: 0, ...targetSession.usage };
 
   history.length = 0;
   history.push({
@@ -2707,55 +1769,66 @@ function printSessionResumed(session) {
   console.log("");
 }
 
-async function promptResumeSession(latest) {
-  if (!process.stdin.isTTY) return false;
-  const msgCount = latest.history.filter((m) => m && m.role !== "system").length;
-  const timeAgo = formatTimeAgo(latest.updatedAt);
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
-
-  return new Promise((resolve) => {
-    rl.question(
-      `\n${THEME.brand}● Found previous session:${THEME.reset} "${THEME.bold}${latest.title}${THEME.reset}" ${THEME.dim}(${msgCount} messages, ${timeAgo})${THEME.reset}\n  ${THEME.cyan}Resume this session?${THEME.reset} [Y/n]: `,
-      (ans) => {
-        rl.close();
-        const choice = (ans || "y").trim().toLowerCase();
-        resolve(choice === "y" || choice === "yes" || choice === "");
-      }
-    );
-  });
-}
-
 // ─────────────────────────────────────────────────────────────
 // 9. Autonomous Agent Loop (Streaming + Multi-Step Tool Calls)
 // ─────────────────────────────────────────────────────────────
 let activeAbortController = null;
-let totalTokensEstimate = { prompt: 0, completion: 0 };
 
 async function promptContinueTurns(currentTurn, limit) {
-  if (!process.stdin.isTTY) return false;
-  const rl = readline.createInterface({
-    input: process.stdin,
-    output: process.stdout
-  });
-
-  return new Promise((resolve) => {
-    rl.question(
-      `\n${THEME.warning}⚠️ Reached tool iteration limit (${currentTurn} turns).${THEME.reset}\n  ${THEME.brand}Continue execution for another ${limit} turns?${THEME.reset} [Y/n]: `,
-      (ans) => {
-        rl.close();
-        const choice = (ans || "y").trim().toLowerCase();
-        resolve(choice === "y" || choice === "yes" || choice === "");
-      }
-    );
-  });
+  const answer = await askConsoleQuestion(
+    `\nReached tool iteration limit (${currentTurn}). Continue for another ${limit} turns? [Y/n]: `
+  );
+  return answer !== null && ["", "y", "yes"].includes(answer.trim().toLowerCase());
 }
 
-async function runSynthesisPass(hist) {
+async function* completionChunks(response) {
+  const contentType = response.headers.get("content-type") || "";
+  if (/\b(?:json|\w+\+json)\b/i.test(contentType)) {
+    const body = await response.json();
+    if (!body?.choices?.[0]?.message) throw new Error("API response did not contain a chat message.");
+    yield body;
+    return;
+  }
+  if (!response.body) throw new Error("API response did not contain a body.");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let data = [];
+  let finished = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += done ? decoder.decode() + "\n\n" : decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
+      for (const rawLine of lines) {
+        const line = rawLine.trimEnd();
+        if (line.startsWith("data:")) {
+          data.push(line.slice(5).trimStart());
+          continue;
+        }
+        if (line || !data.length) continue;
+        const event = data.join("\n");
+        data = [];
+        if (event === "[DONE]") return;
+        const chunk = JSON.parse(event);
+        if (chunk?.error) throw new Error(chunk.error.message || "The provider returned a stream error.");
+        if (chunk?.choices?.[0]?.finish_reason) finished = true;
+        yield chunk;
+      }
+      if (done) break;
+    }
+    if (!finished) throw new Error("The provider closed the stream before finishing the reply.");
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
+
+async function runSynthesisPass(hist, model) {
   const payload = {
-    model: MODEL,
+    model,
     stream: true,
     messages: [
       ...hist,
@@ -2776,59 +1849,66 @@ async function runSynthesisPass(hist) {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${API_KEY}`
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(120000)
     });
-    if (!res.ok) return;
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     let summaryText = "";
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop();
-
-      for (const rawLine of lines) {
-        const trimmed = rawLine.trim();
-        if (!trimmed || !trimmed.startsWith("data: ")) continue;
-        const jsonStr = trimmed.replace("data: ", "").trim();
-        if (jsonStr === "[DONE]") continue;
-
-        try {
-          const parsed = JSON.parse(jsonStr);
-          const delta = parsed.choices?.[0]?.delta;
-          if (delta?.content) {
-            process.stdout.write(delta.content);
-            summaryText += delta.content;
-          }
-        } catch {}
+    let reportedUsage;
+    for await (const chunk of completionChunks(res)) {
+      reportedUsage = chunk?.usage ?? reportedUsage;
+      const choice = chunk?.choices?.[0];
+      const content = (choice?.delta || choice?.message)?.content;
+      if (typeof content === "string") {
+        process.stdout.write(content);
+        summaryText += content;
       }
     }
+    recordUsage(reportedUsage);
     process.stdout.write("\n");
     if (summaryText) {
       hist.push({ role: "assistant", content: summaryText });
     }
+    return Boolean(summaryText.trim());
   } catch (err) {
     console.log(`\n${THEME.dim}(Summary stream ended: ${err.message})${THEME.reset}\n`);
+    return false;
   }
 }
 
+function chatRequestSignal(userSignal) {
+  const timeoutSignal = AbortSignal.timeout(envConfig.requestTimeout);
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([userSignal, timeoutSignal]);
+  const controller = new AbortController();
+  const signals = [userSignal, timeoutSignal];
+  const abort = (event) => {
+    for (const signal of signals) signal.removeEventListener("abort", abort);
+    controller.abort(event.target.reason);
+  };
+  for (const signal of signals) signal.addEventListener("abort", abort, { once: true });
+  return controller.signal;
+}
+
 async function runAgentLoop(userInstruction) {
+  if (!API_KEY) {
+    console.error(`\n${THEME.error}Set OPENAI_API_KEY to send a chat message. Use /doctor to check your configuration.${THEME.reset}\n`);
+    return false;
+  }
   history.push({ role: "user", content: userInstruction });
 
   let activeMaxTurns = MAX_TURNS || 100;
   let turn = 0;
+  let requestModel = MODEL;
 
   while (turn < activeMaxTurns) {
+    if (process.stdin.isTTY && interactiveReadline?.closed) return false;
     turn++;
     activeAbortController = new AbortController();
+    const userSignal = activeAbortController.signal;
+    const requestSignal = chatRequestSignal(userSignal);
 
     const payload = {
-      model: MODEL,
+      model: requestModel,
       stream: true,
       messages: history,
       tools: TOOLS_DEFINITIONS
@@ -2839,24 +1919,25 @@ async function runAgentLoop(userInstruction) {
 
     let res = null;
     let retries = 0;
-    const MAX_RETRIES = parseInt(process.env.MAX_RETRIES || "10", 10) || 10;
+    const MAX_RETRIES = envConfig.maxRetries;
     let lastNetworkError = null;
 
     while (retries <= MAX_RETRIES) {
-      if (activeAbortController?.signal?.aborted) {
+      if (requestSignal.aborted) {
+        activeAbortController = null;
         readline.clearLine(process.stdout, 0);
         readline.cursorTo(process.stdout, 0);
-        console.log(`\n${THEME.warning}⚠️ Request interrupted by user.${THEME.reset}\n`);
+        console.log(userSignal.aborted ? "\nRequest interrupted by user.\n" : "\nChat request timed out.\n");
         if (history.length > 0 && history[history.length - 1].role === "user") {
           history.pop();
         }
-        return;
+        return false;
       }
 
       process.stdout.write(
         retries > 0
-          ? `${THEME.warning}⏳ Retrying connection (${retries}/${MAX_RETRIES}) to ${MODEL}...${THEME.reset}\r`
-          : `${THEME.dim}● Contacting ${MODEL}...${THEME.reset}\r`
+          ? `${THEME.warning}⏳ Retrying connection (${retries}/${MAX_RETRIES}) to ${requestModel}...${THEME.reset}\r`
+          : `${THEME.dim}● Contacting ${requestModel}...${THEME.reset}\r`
       );
 
       try {
@@ -2867,29 +1948,23 @@ async function runAgentLoop(userInstruction) {
             "Authorization": `Bearer ${API_KEY}`
           },
           body: JSON.stringify(payload),
-          signal: activeAbortController.signal
+          signal: requestSignal
         });
         lastNetworkError = null;
       } catch (err) {
         readline.clearLine(process.stdout, 0);
         readline.cursorTo(process.stdout, 0);
-        if (err.name === "AbortError") {
-          console.log(`\n${THEME.warning}⚠️ Request interrupted by user.${THEME.reset}\n`);
-          if (history.length > 0 && history[history.length - 1].role === "user") {
-            history.pop();
-          }
-          return;
-        }
+        if (requestSignal.aborted) continue;
 
         retries++;
         lastNetworkError = err;
 
         if (retries <= MAX_RETRIES) {
-          const delay = Math.min(1000 + retries * 500, 5000);
+          const waitMs = Math.min(1000 + retries * 500, 5000);
           process.stdout.write(
-            `${THEME.warning}⏳ Connection dropped (${err.message || "network error"}). Retrying (${retries}/${MAX_RETRIES}) in ${(delay / 1000).toFixed(1)}s...${THEME.reset}\r`
+            `${THEME.warning}⏳ Connection dropped (${err.message || "network error"}). Retrying (${retries}/${MAX_RETRIES}) in ${(waitMs / 1000).toFixed(1)}s...${THEME.reset}\r`
           );
-          await new Promise((r) => setTimeout(r, delay));
+          await delay(waitMs, undefined, { signal: requestSignal }).catch(() => {});
           continue;
         }
         break;
@@ -2900,18 +1975,19 @@ async function runAgentLoop(userInstruction) {
       if (isTransient) {
         retries++;
         if (retries <= MAX_RETRIES) {
-          if (retries >= 3 && MODEL !== "auto") {
+          await res.body?.cancel().catch(() => {});
+          if (retries >= 3 && requestModel !== "auto") {
             readline.clearLine(process.stdout, 0);
             readline.cursorTo(process.stdout, 0);
-            console.log(`\n${THEME.warning}⚠️ Model '${MODEL}' reported busy (${res.status}). Switching to 'auto' router...${THEME.reset}`);
-            MODEL = "auto";
+            console.log(`\n${THEME.warning}⚠️ Model '${requestModel}' reported busy (${res.status}). Trying 'auto' for this reply...${THEME.reset}`);
+            requestModel = "auto";
             payload.model = "auto";
           }
-          const delay = Math.min(1000 + retries * 500, 5000);
+          const waitMs = Math.min(1000 + retries * 500, 5000);
           process.stdout.write(
-            `${THEME.warning}⏳ Upstream busy (HTTP ${res.status}). Retrying (${retries}/${MAX_RETRIES}) in ${(delay / 1000).toFixed(1)}s...${THEME.reset}\r`
+            `${THEME.warning}⏳ Upstream busy (HTTP ${res.status}). Retrying (${retries}/${MAX_RETRIES}) in ${(waitMs / 1000).toFixed(1)}s...${THEME.reset}\r`
           );
-          await new Promise((r) => setTimeout(r, delay));
+          await delay(waitMs, undefined, { signal: requestSignal }).catch(() => {});
           continue;
         }
         break;
@@ -2923,130 +1999,121 @@ async function runAgentLoop(userInstruction) {
     readline.clearLine(process.stdout, 0);
     readline.cursorTo(process.stdout, 0);
 
-    activeAbortController = null;
-
     if (!res || lastNetworkError) {
-      console.log(`\n${THEME.error}❌ Network Error:${THEME.reset} Could not reach ${BASE_URL} after ${MAX_RETRIES} attempts.`);
+      activeAbortController = null;
+      console.log(`\n${THEME.error}❌ Network Error:${THEME.reset} Could not reach ${BASE_URL} after ${retries} attempt(s).`);
       console.log(`${THEME.dim}Details: ${lastNetworkError ? lastNetworkError.message : "Connection failed"}${THEME.reset}`);
       console.log(`${THEME.dim}Tip: Run /doctor to check your endpoint and credentials, or verify your network connection.${THEME.reset}\n`);
       if (history.length > 0 && history[history.length - 1].role === "user") {
         history.pop();
       }
-      return;
+      return false;
     }
 
     if (!res.ok) {
-      const errText = await res.text();
-      const isRateLimitOrCooldown = [429, 500, 502, 503, 504].includes(res.status);
-      if (isRateLimitOrCooldown && MODEL !== "auto") {
-        console.log(`\n${THEME.warning}⚠️ Model '${MODEL}' hit provider rate-limits or cooldown.${THEME.reset}`);
-        console.log(`${THEME.cyan}🔄 Automatically failing over to 'auto' router to use available healthy models/keys...${THEME.reset}\n`);
-        MODEL = "auto";
-        continue;
-      }
+      const errText = truncateText(await res.text().catch(() => ""), 600);
       console.log(`\n${THEME.error}❌ API Error (${res.status}):${THEME.reset} ${errText}\n`);
+      activeAbortController = null;
       if (history.length > 0 && history[history.length - 1].role === "user") {
         history.pop();
       }
-      return;
+      return false;
     }
 
     let fullReply = "";
     let isThinking = false;
     let thinkingStartTime = null;
+    let reportedUsage;
+    let finishReason;
     const toolCallsMap = new Map();
 
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
+      for await (const chunk of completionChunks(res)) {
+        reportedUsage = chunk?.usage ?? reportedUsage;
+        const choice = chunk?.choices?.[0];
+        finishReason = choice?.finish_reason ?? finishReason;
+        const delta = choice?.delta || choice?.message;
+        if (!delta) continue;
 
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop();
-
-        for (const rawLine of lines) {
-          const trimmed = rawLine.trim();
-          if (!trimmed || !trimmed.startsWith("data: ")) continue;
-          const jsonStr = trimmed.replace("data: ", "").trim();
-          if (jsonStr === "[DONE]") continue;
-
-          let parsed;
-          try {
-            parsed = JSON.parse(jsonStr);
-          } catch {
-            continue;
+        // Streaming Reasoning / Thinking trace
+        if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
+          if (!isThinking) {
+            thinkingStartTime = Date.now();
+            console.log(`${THEME.dim}╭─ Thinking ──────────────────────────────────────────╮${THEME.reset}`);
+            process.stdout.write(`  ${THEME.dim}`);
+            isThinking = true;
           }
+          process.stdout.write(delta.reasoning_content);
+        }
 
-          const choice = parsed.choices?.[0];
-          const delta = choice?.delta;
-          if (!delta) continue;
-
-          // Streaming Reasoning / Thinking trace
-          if (delta.reasoning_content) {
-            if (!isThinking) {
-              thinkingStartTime = Date.now();
-              console.log(`${THEME.dim}╭─ Thinking ──────────────────────────────────────────╮${THEME.reset}`);
-              process.stdout.write(`  ${THEME.dim}`);
-              isThinking = true;
-            }
-            process.stdout.write(delta.reasoning_content);
+        // Streaming Assistant Content
+        if (typeof delta.content === "string" && delta.content) {
+          if (isThinking) {
+            const elapsed = ((Date.now() - (thinkingStartTime || Date.now())) / 1000).toFixed(1);
+            process.stdout.write(`${THEME.reset}\n${THEME.dim}╰── (${elapsed}s) ──────────────────────────────────────╯${THEME.reset}\n\n`);
+            isThinking = false;
           }
+          process.stdout.write(delta.content);
+          fullReply += delta.content;
+        }
 
-          // Streaming Assistant Content
-          if (delta.content) {
-            if (isThinking) {
-              const elapsed = ((Date.now() - (thinkingStartTime || Date.now())) / 1000).toFixed(1);
-              process.stdout.write(`${THEME.reset}\n${THEME.dim}╰── (${elapsed}s) ──────────────────────────────────────╯${THEME.reset}\n\n`);
-              isThinking = false;
-            }
-            process.stdout.write(delta.content);
-            fullReply += delta.content;
-          }
-
-          // Streaming Tool Calls
-          if (Array.isArray(delta.tool_calls)) {
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              if (!toolCallsMap.has(idx)) {
-                toolCallsMap.set(idx, {
-                  id: tc.id || `call_${Date.now()}_${idx}`,
-                  type: tc.type || "function",
-                  function: {
-                    name: tc.function?.name || "",
-                    arguments: tc.function?.arguments || ""
-                  },
-                  ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {})
-                });
-              } else {
-                const existing = toolCallsMap.get(idx);
-                if (tc.id) existing.id = tc.id;
-                if (tc.type) existing.type = tc.type;
-                if (tc.function?.name) existing.function.name += tc.function.name;
-                if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
-                if (tc.thought_signature) existing.thought_signature = tc.thought_signature;
-              }
+        // Streaming Tool Calls
+        if (Array.isArray(delta.tool_calls)) {
+          for (const [position, tc] of delta.tool_calls.entries()) {
+            const idx = tc.index ?? position;
+            if (!toolCallsMap.has(idx)) {
+              toolCallsMap.set(idx, {
+                id: tc.id || `call_${Date.now()}_${idx}`,
+                type: tc.type || "function",
+                function: {
+                  name: tc.function?.name || "",
+                  arguments: tc.function?.arguments || ""
+                },
+                ...(tc.thought_signature ? { thought_signature: tc.thought_signature } : {})
+              });
+            } else {
+              const existing = toolCallsMap.get(idx);
+              if (tc.id) existing.id = tc.id;
+              if (tc.type) existing.type = tc.type;
+              if (tc.function?.name) existing.function.name += tc.function.name;
+              if (tc.function?.arguments) existing.function.arguments += tc.function.arguments;
+              if (tc.thought_signature) existing.thought_signature = tc.thought_signature;
             }
           }
         }
       }
+      if ([...toolCallsMap.values()].some((call) => !call.function.name)) {
+        throw new Error("The provider returned an incomplete tool call.");
+      }
+      if (toolCallsMap.size && ["length", "content_filter"].includes(finishReason)) {
+        throw new Error(`The provider stopped before completing the tool calls (${finishReason}).`);
+      }
+      if (!fullReply.trim() && !toolCallsMap.size) throw new Error("The provider returned an empty reply.");
+      recordUsage(reportedUsage);
     } catch (streamErr) {
-      if (streamErr.name === "AbortError") {
+      activeAbortController = null;
+      if (isThinking) process.stdout.write(THEME.reset + "\n");
+      if (userSignal.aborted) {
         console.log(`\n${THEME.warning}⚠️ Stream interrupted by user.${THEME.reset}\n`);
-        if (history.length > 0 && history[history.length - 1].role === "user" && toolCallsMap.size === 0 && !fullReply) {
+        if (fullReply) {
+          history.push({ role: "assistant", content: fullReply });
+        } else if (history.length > 0 && history[history.length - 1].role === "user") {
           history.pop();
         }
-        return;
+        saveCurrentSession();
+        return false;
       }
-      console.log(`\n${THEME.error}❌ Stream Error: ${streamErr.message}${THEME.reset}\n`);
-      if (toolCallsMap.size === 0 && !fullReply && history.length > 0 && history[history.length - 1].role === "user") {
+      const message = requestSignal.aborted ? "Chat request timed out." : streamErr.message;
+      console.log(`\n${THEME.error}❌ Stream Error: ${message}${THEME.reset}\n`);
+      if (fullReply) {
+        history.push({ role: "assistant", content: fullReply });
+      } else if (history.length > 0 && history[history.length - 1].role === "user") {
         history.pop();
       }
+      saveCurrentSession();
+      return false;
     }
+    activeAbortController = null;
 
     if (isThinking) {
       const elapsed = ((Date.now() - (thinkingStartTime || Date.now())) / 1000).toFixed(1);
@@ -3054,16 +2121,10 @@ async function runAgentLoop(userInstruction) {
     }
 
     process.stdout.write("\n");
+    if (finishReason === "length") console.log("The reply reached the provider's output limit.");
 
-    const toolCalls = Array.from(toolCallsMap.values()).filter(t => t.function?.name);
-
-    // Fallback: detect JSON tool calls in markdown if model outputted raw text instead of tool calling
-    if (toolCalls.length === 0) {
-      const markdownCalls = detectMarkdownToolCalls(fullReply);
-      if (markdownCalls.length > 0) {
-        toolCalls.push(...markdownCalls);
-      }
-    }
+    const toolCalls = [...toolCallsMap.entries()].sort(([a], [b]) => a - b)
+      .map(([, call]) => call).filter((call) => call.function?.name);
 
     if (toolCalls.length > 0) {
       // Record assistant message with tool calls
@@ -3075,14 +2136,25 @@ async function runAgentLoop(userInstruction) {
 
       // Execute each tool sequentially
       for (const tc of toolCalls) {
-        let argsObj = {};
+        let result;
+        let argsObj;
         try {
           argsObj = JSON.parse(tc.function.arguments || "{}");
+          if (!argsObj || typeof argsObj !== "object" || Array.isArray(argsObj)) {
+            throw new Error("Tool arguments must be a JSON object.");
+          }
         } catch {
-          argsObj = { raw: tc.function.arguments };
+          result = { success: false, error: `Invalid arguments for ${tc.function.name}: expected a JSON object.` };
         }
-
-        const result = await executeTool(tc.function.name, argsObj);
+        if (!result) {
+          try {
+            result = process.stdin.isTTY && interactiveReadline?.closed
+              ? { success: false, error: "Terminal session closed." }
+              : await executeTool(tc.function.name, argsObj);
+          } catch (err) {
+            result = { success: false, error: `Tool ${tc.function.name} failed: ${err.message}` };
+          }
+        }
 
         history.push({
           role: "tool",
@@ -3090,6 +2162,7 @@ async function runAgentLoop(userInstruction) {
           content: JSON.stringify(result)
         });
       }
+      saveCurrentSession();
 
       // Check if turn limit is reached after tool executions
       if (turn >= activeMaxTurns) {
@@ -3104,8 +2177,10 @@ async function runAgentLoop(userInstruction) {
           continue;
         } else {
           console.log(`\n${THEME.warning}⚠️ Maximum tool iterations reached (${activeMaxTurns} turns). Synthesizing response...${THEME.reset}\n`);
-          await runSynthesisPass(history);
-          break;
+          const summarized = await runSynthesisPass(history, requestModel);
+          saveCurrentSession();
+          if (!summarized) console.log("Tool results are saved in the session. The provider did not return a summary.");
+          return summarized;
         }
       }
 
@@ -3120,44 +2195,55 @@ async function runAgentLoop(userInstruction) {
 
   // Auto-save session after every turn
   saveCurrentSession();
+  return true;
 }
 
 // ─────────────────────────────────────────────────────────────
 // 10. Slash Commands Implementation
 // ─────────────────────────────────────────────────────────────
 async function handleInitCommand(args = "") {
-  const isForce = typeof args === "string" && (args.includes("--force") || args.includes("-f") || args.includes("force"));
+  const tokens = args.match(/"[^"]*"|'[^']*'|\S+/g) || [];
+  const forceFlags = new Set(["--force", "-f"]);
+  const isForce = tokens.some((token) => forceFlags.has(token));
+  const requestedPath = tokens.filter((token) => !forceFlags.has(token)).join(" ").replace(/^["']|["']$/g, "");
+  const projectDir = requestedPath ? path.resolve(WORKING_DIR, requestedPath) : WORKING_DIR;
   const cortexCandidates = [
-    path.join(WORKING_DIR, "cortex.md"),
-    path.join(WORKING_DIR, "CORTEX.md")
+    path.join(projectDir, "cortex.md"),
+    path.join(projectDir, "CORTEX.md")
   ];
+  const existingGuide = cortexCandidates.find((candidate) => fs.existsSync(candidate));
   for (const c of cortexCandidates) {
     if (fs.existsSync(c) && !isForce) {
-      console.log(`\n${THEME.warning}● ${path.basename(c)} already exists in ${WORKING_DIR}.${THEME.reset}`);
+      console.log(`\n${THEME.warning}● ${path.basename(c)} already exists in ${projectDir}.${THEME.reset}`);
       console.log(`${THEME.dim}Use /memory to view its contents, or /init --force to re-analyze and overwrite.${THEME.reset}\n`);
-      return;
+      return false;
     }
   }
 
-  process.stdout.write(`\n${THEME.brand}● Analyzing project codebase to generate in-detail cortex.md...${THEME.reset} `);
-  const cortexPath = path.join(WORKING_DIR, "cortex.md");
-
+  process.stdout.write(`\n${THEME.brand}● Inspecting ${projectDir} to generate cortex.md...${THEME.reset} `);
   try {
-    const analysis = analyzeProjectCodebase(WORKING_DIR);
-    const content = generateCortexMd(WORKING_DIR, analysis);
-    fs.writeFileSync(cortexPath, content, "utf8");
-    resetHistory();
+    const filename = existingGuide ? path.basename(existingGuide) : "cortex.md";
+    const { analysis, output } = writeProjectGuide(projectDir, filename, isForce);
+    if (path.resolve(projectDir) === path.resolve(WORKING_DIR)) {
+      refreshProjectContext();
+      saveCurrentSession();
+    }
 
     console.log(`${THEME.success}✔ Done!${THEME.reset}\n`);
-    console.log(`  ${THEME.success}✔ Successfully created cortex.md in ${WORKING_DIR}${THEME.reset}`);
-    console.log(`  ${THEME.dim}Detailed project architecture and engineering guidelines are now loaded as default memory in every session.${THEME.reset}`);
-    console.log(`  ${THEME.dim}Run /memory anytime to inspect active project memory.${THEME.reset}\n`);
+    console.log(`  ${THEME.success}✔ Wrote ${output} from ${analysis.files.length} inspected text files.${THEME.reset}`);
+    console.log(`  ${THEME.dim}Run /memory in that project to inspect the guide.${THEME.reset}\n`);
+    return true;
   } catch (err) {
     console.log(`\n${THEME.error}❌ Could not create cortex.md:${THEME.reset} ${err.message}\n`);
+    return false;
   }
 }
 
 async function handleCompactCommand() {
+  if (!API_KEY) {
+    console.error("\nSet OPENAI_API_KEY to summarize the conversation.\n");
+    return;
+  }
   if (history.length <= 3) {
     console.log(`\n${THEME.dim}History is already compact (${history.length} messages).${THEME.reset}\n`);
     return;
@@ -3177,21 +2263,27 @@ async function handleCompactCommand() {
       body: JSON.stringify({
         model: MODEL,
         messages: [{ role: "user", content: prompt }]
-      })
+      }),
+      signal: AbortSignal.timeout(120000)
     });
 
     if (res.ok) {
       const data = await res.json();
-      const summary = data.choices?.[0]?.message?.content || "";
-      resetHistory();
-      history.push({
-        role: "assistant",
+      const summary = data?.choices?.[0]?.message?.content;
+      recordUsage(data?.usage);
+      if (typeof summary !== "string" || !summary.trim()) {
+        console.log(`  ${THEME.error}✖ Model returned an empty summary; history was preserved.${THEME.reset}\n`);
+        return;
+      }
+      history.splice(1, history.length - 1, {
+        role: "user",
         content: `[Context Compacted]: Summary of earlier session context:\n${summary}`
       });
       saveCurrentSession();
       console.log(`  ${THEME.success}✔ Context compacted successfully.${THEME.reset} (${messagesToSummarize.length} messages -> 1 summary)\n`);
     } else {
-      console.log(`  ${THEME.error}✖ Failed to summarize history.${THEME.reset}\n`);
+      console.log(`  ${THEME.error}✖ Could not summarize history (HTTP ${res.status}).${THEME.reset}\n`);
+      await res.body?.cancel();
     }
   } catch (err) {
     console.log(`  ${THEME.error}✖ Error compacting history: ${err.message}${THEME.reset}\n`);
@@ -3202,28 +2294,30 @@ async function handleDoctorCommand() {
   console.log(`\n${THEME.brand}${THEME.bold}● Cortex CLI Health Check & Diagnostics${THEME.reset}\n`);
 
   // 1. Endpoint Check
-  process.stdout.write(`  Checking FreeLLMAPI endpoint (${BASE_URL})... `);
-  let endpointOk = false;
+  process.stdout.write(`  Checking model list (${BASE_URL}/models)... `);
+  let modelIds = null;
   try {
     const res = await fetch(`${BASE_URL}/models`, {
-      headers: { "Authorization": `Bearer ${API_KEY}` },
+      headers: API_KEY ? { "Authorization": `Bearer ${API_KEY}` } : {},
       signal: AbortSignal.timeout(3000)
     });
     if (res.ok) {
-      console.log(`${THEME.success}✔ OK (${res.status})${THEME.reset}`);
-      endpointOk = true;
+      const body = await res.json();
+      if (!Array.isArray(body?.data)) throw new Error("Response did not contain a model list");
+      modelIds = body.data.map((model) => model?.id).filter((id) => typeof id === "string");
+      console.log(`${THEME.success}✔ Received ${modelIds.length} model IDs${THEME.reset}`);
     } else {
       console.log(`${THEME.warning}⚠ HTTP ${res.status}${THEME.reset}`);
+      await res.body?.cancel();
     }
   } catch (e) {
-    console.log(`${THEME.error}✖ Unreachable (${e.message})${THEME.reset}`);
+    console.log(`${THEME.error}✖ Could not read the model list (${e.message})${THEME.reset}`);
   }
 
   // 2. API Key Check
   process.stdout.write(`  Checking API Key... `);
   if (API_KEY) {
-    const masked = API_KEY.slice(0, 12) + "..." + API_KEY.slice(-4);
-    console.log(`${THEME.success}✔ Present${THEME.reset} ${THEME.dim}(${masked})${THEME.reset}`);
+    console.log(`${THEME.success}✔ Configured${THEME.reset}`);
   } else {
     console.log(`${THEME.error}✖ Missing OPENAI_API_KEY${THEME.reset}`);
   }
@@ -3252,12 +2346,15 @@ async function handleDoctorCommand() {
   console.log(`  Git Repository: ${branch ? `${THEME.success}✔ Branch: ${branch}${THEME.reset}` : `${THEME.dim}Not a git repo${THEME.reset}`}`);
 
   console.log(`\n${THEME.brand}● Summary:${THEME.reset}`);
-  if (!endpointOk) {
-    console.log(`  ${THEME.warning}👉 FreeLLMAPI is not currently responding at ${BASE_URL}.${THEME.reset}`);
-    console.log(`  ${THEME.dim}Start your FreeLLMAPI service or configure OPENAI_BASE_URL in .env${THEME.reset}\n`);
+  if (!modelIds) {
+    console.log("  Check the endpoint URL, service status, and credentials.\n");
+  } else if (!modelIds.includes(MODEL)) {
+    console.log(`  The endpoint did not list "${MODEL}". Check the model ID with your provider.`);
+    if (modelIds.length) console.log(`  Listed models include ${modelIds.slice(0, 8).join(", ")}.`);
   } else {
-    console.log(`  ${THEME.success}✔ All systems operational and ready to assist.${THEME.reset}\n`);
+    console.log(`  The model list includes "${MODEL}".\n`);
   }
+  return Boolean(modelIds && API_KEY);
 }
 
 function handleGitCommand() {
@@ -3269,16 +2366,22 @@ function handleGitCommand() {
 
   console.log(`\n${THEME.brand}● Git Status [Branch: ${branch}]${THEME.reset}`);
   try {
-    const status = execSync("git status --short", { cwd: WORKING_DIR }).toString().trim();
-    if (status) {
-      console.log(status.split("\n").map(l => `  ${l}`).join("\n"));
+    const options = { cwd: WORKING_DIR, stdio: ["ignore", "pipe", "ignore"], timeout: 5000 };
+    const status = execFileSync("git", ["status", "--short", "--branch"], options).toString().trimEnd();
+    const entries = status.split(/\r?\n/).filter((line) => !line.startsWith("##") && line);
+    if (entries.length) {
+      console.log(entries.map((line) => `  ${line}`).join("\n"));
     } else {
       console.log(`  ${THEME.success}Working tree clean.${THEME.reset}`);
     }
 
     console.log(`\n${THEME.dim}Recent Commits:${THEME.reset}`);
-    const log = execSync("git log -n 3 --oneline", { cwd: WORKING_DIR }).toString().trim();
-    console.log(log.split("\n").map(l => `  ${THEME.dim}${l}${THEME.reset}`).join("\n"));
+    if (status.startsWith("## No commits yet")) {
+      console.log("  No commits yet.");
+    } else {
+      const log = execFileSync("git", ["log", "-n", "3", "--oneline"], options).toString().trim();
+      console.log(log.split("\n").map(l => `  ${THEME.dim}${l}${THEME.reset}`).join("\n"));
+    }
   } catch (err) {
     console.log(`  ${THEME.error}Error querying git: ${err.message}${THEME.reset}`);
   }
@@ -3339,7 +2442,7 @@ function printCortexBanner() {
   const projectName = getProjectName(WORKING_DIR);
 
   console.log(`\n${THEME.brand}╭${"─".repeat(width)}╮${THEME.reset}`);
-  printBoxLine(`${THEME.brand}${THEME.bold}● Cortex CLI${THEME.reset} ${THEME.dim}(v2.5 Autonomous Engineering Agent)${THEME.reset}`, width);
+  printBoxLine(`${THEME.brand}${THEME.bold}● Cortex CLI${THEME.reset} ${THEME.dim}(v${VERSION})${THEME.reset}`, width);
   printBoxLine(`Project: ${THEME.bold}${THEME.green}${projectName}${THEME.reset}`, width);
   printBoxLine(`Dir: ${THEME.white}${path.basename(WORKING_DIR)}${THEME.reset}${branch ? `  ${THEME.dim}|${THEME.reset}  Git: ${THEME.magenta}${branch}${THEME.reset}` : ""}  ${THEME.dim}|${THEME.reset}  Approvals: ${AUTO_APPROVE ? `${THEME.success}auto${THEME.reset}` : `${THEME.warning}confirm${THEME.reset}`}`, width);
   printBoxLine(`Model: ${THEME.cyan}${MODEL}${THEME.reset}  ${THEME.dim}|${THEME.reset}  Effort: ${THEME.cyan}${REASONING_EFFORT || "high"}${THEME.reset}  ${THEME.dim}|${THEME.reset}  Max Turns: ${THEME.cyan}${MAX_TURNS}${THEME.reset}`, width);
@@ -3361,12 +2464,6 @@ async function startREPL() {
   await runFirstTimeOnboardingIfNeeded(initProjectFlag);
   ensureSessionsDir(getSessionsDir(WORKING_DIR));
   migrateLegacySessionsIfNeeded();
-
-  if (!API_KEY) {
-    console.error(`\n${THEME.error}❌ Error: OPENAI_API_KEY environment variable is not set.${THEME.reset}`);
-    console.log(`${THEME.dim}Add it to .env or pass it as an argument: node cli.js freellmapi-YOURKEY${THEME.reset}\n`);
-    process.exit(1);
-  }
 
   let resumedSession = null;
   if (NEW_SESSION_FLAG) {
@@ -3400,11 +2497,11 @@ async function startREPL() {
     input: process.stdin,
     output: process.stdout,
     prompt: PROMPT_PRIMARY,
-    terminal: process.stdin.isTTY ?? true
+    terminal: Boolean(process.stdin.isTTY)
   });
+  interactiveReadline = rl;
 
   let multilineBuffer = [];
-  let bufferTimeout = null;
   let isExecuting = false;
   let lastReturnAt = 0;
   let lastCtrlJAt = 0;
@@ -3412,7 +2509,7 @@ async function startREPL() {
   let pasteResetTimer = null;
 
   // Intercept raw stdin to detect multiline paste streams from clipboard
-  if (process.stdin && typeof process.stdin.prependListener === "function") {
+  if (process.stdin.isTTY) {
     process.stdin.prependListener("data", (chunk) => {
       const chunkStr = chunk ? chunk.toString() : "";
       const trimmedEnd = chunkStr.replace(/[\r\n]+$/, "");
@@ -3538,10 +2635,16 @@ async function startREPL() {
     if (input.startsWith("!")) {
       const shellCmd = input.slice(1).trim();
       if (shellCmd) {
-        console.log(`\n${THEME.brand}● Executing shell command:${THEME.reset} ${THEME.bold}${shellCmd}${THEME.reset}`);
-        const res = await toolRunCommand({ command: shellCmd });
-        if (res.stdout) process.stdout.write(res.stdout);
-        if (res.stderr) process.stderr.write(`${THEME.error}${res.stderr}${THEME.reset}`);
+        isExecuting = true;
+        try {
+          console.log(`\n${THEME.brand}● Executing shell command:${THEME.reset} ${THEME.bold}${shellCmd}${THEME.reset}`);
+          const res = await toolRunCommand({ command: shellCmd });
+          if (res.stdout) process.stdout.write(res.stdout);
+          if (res.stderr) process.stderr.write(`${THEME.error}${res.stderr}${THEME.reset}`);
+          if (!res.success) console.error(res.error || `Command failed with exit code ${res.exit_code}.`);
+        } finally {
+          isExecuting = false;
+        }
       }
       console.log("");
       printPromptHeader();
@@ -3552,9 +2655,8 @@ async function startREPL() {
 
     // Slash Commands
     if (input.startsWith("/")) {
-      const parts = input.split(" ");
-      const cmd = parts[0].toLowerCase();
-      const val = parts.slice(1).join(" ").trim();
+      const cmd = input.split(/\s+/, 1)[0].toLowerCase();
+      const val = input.slice(cmd.length).trim();
 
       switch (cmd) {
         case "/exit":
@@ -3567,11 +2669,7 @@ async function startREPL() {
 
         case "/clear":
           saveCurrentSession();
-          currentSessionId = `session_${Date.now()}`;
-          currentSessionTitle = "New Session";
-          currentSessionCreatedAt = Date.now();
-          isCustomNamed = false;
-          resetHistory();
+          beginNewSession();
           console.clear();
           printClaudeBanner();
           console.log(`${THEME.success}✔ Conversation history cleared & context refreshed.${THEME.reset}\n`);
@@ -3651,9 +2749,7 @@ async function startREPL() {
           let targetIdentifier = null;
 
           if (!newSessionName) {
-            rl.pause();
             const inputName = await askConsoleQuestion(`\n  ${THEME.brand}Enter new session name${THEME.reset} [current: "${currentSessionTitle}"]: `);
-            rl.resume();
             if (inputName && inputName.trim()) {
               newSessionName = inputName.trim();
             } else {
@@ -3687,11 +2783,7 @@ async function startREPL() {
         case "/new":
         case "/reset": {
           saveCurrentSession();
-          currentSessionId = `session_${Date.now()}`;
-          currentSessionTitle = "New Session";
-          currentSessionCreatedAt = Date.now();
-          isCustomNamed = false;
-          resetHistory();
+          beginNewSession();
           console.log(`\n${THEME.success}✔ Started a new conversation session.${THEME.reset} ${THEME.dim}(Previous session saved)${THEME.reset}\n`);
           break;
         }
@@ -3710,7 +2802,7 @@ async function startREPL() {
               console.log(`\n${THEME.error}❌ ${res.error}${THEME.reset}\n`);
             }
           } else {
-            saveCurrentSession();
+            if (!saveCurrentSession(true)) break;
             const clean = sanitizeSessionName(currentSessionTitle || currentSessionId);
             console.log(`\n${THEME.success}✔ Active session saved:${THEME.reset} ${THEME.bold}"${currentSessionTitle}"${THEME.reset} ${THEME.dim}(${currentSessionId})${THEME.reset}`);
             console.log(`\n${THEME.dim}Use any of these commands to start/resume this session:${THEME.reset}`);
@@ -3726,41 +2818,15 @@ async function startREPL() {
 
         case "/scan":
         case "/reindex":
-        case "/analyze": {
-          console.log(`\n${THEME.brand}● Scanning and analyzing project files in:${THEME.reset} ${THEME.bold}${WORKING_DIR}${THEME.reset}...`);
-          try {
-            const analysis = analyzeProjectCodebase(WORKING_DIR);
-            const infoContent = generateInformationMd(WORKING_DIR, analysis);
-            const infoPath = path.join(WORKING_DIR, "information.md");
-            fs.writeFileSync(infoPath, infoContent, "utf8");
-            resetHistory();
-            console.log(`\n${THEME.success}✔ Successfully analyzed ${analysis.totalFiles} files (${analysis.totalLines.toLocaleString()} LOC).${THEME.reset}`);
-            if (analysis.detectedFrameworks.length > 0) {
-              console.log(`  ${THEME.cyan}Stack:${THEME.reset}  ${analysis.detectedFrameworks.join(", ")}`);
-            }
-            if (analysis.routes.length > 0) {
-              console.log(`  ${THEME.cyan}Routes:${THEME.reset} ${analysis.routes.map((r) => r.route).join(", ")}`);
-            }
-            console.log(`${THEME.success}✔ Updated ${infoPath}${THEME.reset}`);
-            console.log(`${THEME.dim}Foundational context reloaded into Cortex CLI memory.${THEME.reset}\n`);
-          } catch (err) {
-            console.log(`\n${THEME.error}❌ Error during project scan: ${err.message}${THEME.reset}\n`);
-          }
+        case "/analyze":
+          scanProject();
           break;
-        }
-
         case "/info":
         case "/context": {
           const memory = loadProjectMemory(WORKING_DIR);
           if (memory && memory.info) {
             console.log(`\n${THEME.brand}● Foundational Project Context (${memory.info.file}):${THEME.reset}\n`);
-            const lines = memory.info.content.split("\n");
-            console.log(lines.slice(0, 35).join("\n"));
-            if (lines.length > 35) {
-              console.log(`\n${THEME.dim}... [${lines.length - 35} more lines in ${memory.info.file}. Type /read information.md to view full document]${THEME.reset}\n`);
-            } else {
-              console.log("");
-            }
+            console.log(memory.info.content + "\n");
           } else {
             console.log(`\n${THEME.warning}⚠️ No information.md file found in ${WORKING_DIR}.${THEME.reset}`);
             console.log(`${THEME.dim}Type /scan to deeply analyze all project files and generate information.md.${THEME.reset}\n`);
@@ -3793,15 +2859,27 @@ async function startREPL() {
         }
 
         case "/compact":
-        case "/summarize":
-          await handleCompactCommand();
+        case "/summarize": {
+          isExecuting = true;
+          try {
+            await handleCompactCommand();
+          } finally {
+            isExecuting = false;
+          }
           break;
+        }
 
         case "/project":
         case "/setup": {
-          rl.pause();
-          await runFirstTimeOnboardingIfNeeded(true);
-          rl.resume();
+          const previousDir = WORKING_DIR;
+          saveCurrentSession();
+          isExecuting = true;
+          try {
+            await runFirstTimeOnboardingIfNeeded(true);
+            if (WORKING_DIR !== previousDir) beginNewSession();
+          } finally {
+            isExecuting = false;
+          }
           rl.setPrompt(getPromptString());
           break;
         }
@@ -3812,7 +2890,9 @@ async function startREPL() {
           console.log(`\n${THEME.brand}● Session Statistics:${THEME.reset}`);
           console.log(`  Session ID         : ${currentSessionId}`);
           console.log(`  Session Title      : "${currentSessionTitle}"`);
-          console.log(`  Conversation Turns : ${history.length} messages`);
+          console.log(`  Messages in Context: ${history.length - 1} (excluding system prompt)`);
+          console.log(`  Estimated Context  : ~${Math.ceil(JSON.stringify(history).length / 4).toLocaleString()} tokens (4 characters per token)`);
+          console.log(`  Reported API Usage : ${usage.reportedRequests ? `${usage.reportedTokens.toLocaleString()} tokens across ${usage.reportedRequests}/${usage.requests} completed requests` : "Token counts unavailable from provider"}`);
           console.log(`  Active Model       : ${MODEL}`);
           console.log(`  Reasoning Effort   : ${REASONING_EFFORT}`);
           console.log(`  Max Turns / Prompt : ${MAX_TURNS}`);
@@ -3834,10 +2914,11 @@ async function startREPL() {
 
         case "/cd":
           if (val) {
-            const newDir = resolvePath(val);
+            const newDir = resolvePath(val.replace(/^["']|["']$/g, ""));
             if (fs.existsSync(newDir) && fs.statSync(newDir).isDirectory()) {
+              saveCurrentSession();
               WORKING_DIR = newDir;
-              resetHistory();
+              beginNewSession();
               rl.setPrompt(getPromptString());
               console.log(`\n📂 Working directory updated to: ${THEME.bold}${WORKING_DIR}${THEME.reset} [Project: ${THEME.bold}${THEME.green}${getProjectName(WORKING_DIR)}${THEME.reset}]\n`);
             } else {
@@ -3850,15 +2931,15 @@ async function startREPL() {
 
         case "/ls":
         case "/dir": {
-          const res = toolListDirectory({ path: val || "." });
-          console.log(`\n${res.items}\n`);
+          const res = toolListDirectory({ path: val.replace(/^["']|["']$/g, "") || "." });
+          console.log(`\n${res.success ? res.items || "Directory is empty." : res.error}\n`);
           break;
         }
 
         case "/read":
         case "/cat": {
           if (val) {
-            const res = toolReadFile({ path: val });
+            const res = toolReadFile({ path: val.replace(/^["']|["']$/g, "") });
             if (res.success) {
               console.log(`\n${res.content}\n`);
             } else {
@@ -3900,9 +2981,11 @@ async function startREPL() {
           } else if (mode === "confirm" || mode === "strict" || mode === "ask") {
             AUTO_APPROVE = false;
             console.log(`\n✔ Strict permissions enabled. The CLI will ask before executing tools.\n`);
-          } else {
+          } else if (!mode) {
             AUTO_APPROVE = !AUTO_APPROVE;
             console.log(`\nPermissions toggled: Auto-approve is now ${AUTO_APPROVE ? "ON" : "OFF (Confirming)"}.\n`);
+          } else {
+            console.log("\nUsage: /permissions auto | confirm\n");
           }
           break;
         }
@@ -3966,10 +3049,10 @@ ${THEME.bold}Engineering & Context:${THEME.reset}
   ${THEME.brand}/scan${THEME.reset}                 Deeply inspect project files and regenerate information.md
   ${THEME.brand}/info${THEME.reset}                 View foundational project context loaded from information.md
   ${THEME.brand}/project${THEME.reset}              Re-run project setup wizard and switch target project folder
-  ${THEME.brand}/init${THEME.reset}, ${THEME.brand}/in${THEME.reset}           Analyze workspace and create detailed cortex.md project memory
+  ${THEME.brand}/init [path] [--force]${THEME.reset}   Inspect a project and write cortex.md
   ${THEME.brand}/memory${THEME.reset}               View active project memory loaded from cortex.md
   ${THEME.brand}/compact${THEME.reset}              Compact conversation history to conserve context
-  ${THEME.brand}/tokens${THEME.reset}               Show message turns and token usage statistics
+  ${THEME.brand}/tokens${THEME.reset}               Show estimated context and provider-reported token usage
   ${THEME.brand}/clear${THEME.reset}                Clear history and refresh agent context
   ${THEME.brand}/doctor${THEME.reset}               Test endpoint, model, and system health
   ${THEME.brand}/git${THEME.reset}                  Show git branch, working tree status, and recent log
@@ -4018,11 +3101,7 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
   let inBlockMode = false;
   let blockDelimiter = null; // '"""', "'''", '```', or 'COMMAND'
 
-  function flushBuffer() {
-    if (bufferTimeout) {
-      clearTimeout(bufferTimeout);
-      bufferTimeout = null;
-    }
+  async function flushBuffer() {
     const fullText = multilineBuffer.join("\n").trim();
     multilineBuffer = [];
     rl.setPrompt(PROMPT_PRIMARY);
@@ -4030,7 +3109,7 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
       if (rl.history && rl.history.length > 0) {
         rl.history[0] = fullText;
       }
-      processUserPrompt(fullText);
+      await processUserPrompt(fullText);
     } else {
       printPromptHeader();
       rl.prompt();
@@ -4038,7 +3117,8 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
   }
 
   // Handle multi-line, paste, block delimiters, and continuation lines
-  rl.on("line", (line) => {
+  async function handleLine(line) {
+
     // 1. In active explicit multi-line block mode
     if (inBlockMode) {
       const trimmed = line.trim();
@@ -4060,7 +3140,7 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
         inBlockMode = false;
         blockDelimiter = null;
         rl.setPrompt(getPromptString());
-        flushBuffer();
+        await flushBuffer();
         return;
       }
 
@@ -4075,7 +3155,7 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
           inBlockMode = false;
           blockDelimiter = null;
           rl.setPrompt(getPromptString());
-          flushBuffer();
+          await flushBuffer();
           return;
         }
       }
@@ -4098,7 +3178,7 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
       if (closeIdx !== -1) {
         const fullContent = afterDelim.slice(0, closeIdx).trim();
         if (fullContent) {
-          processUserPrompt(fullContent);
+          await processUserPrompt(fullContent);
         } else {
           printPromptHeader();
           rl.prompt();
@@ -4145,7 +3225,7 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
     if (multilineBuffer.length === 1 && (line.trim().startsWith("/") || line.trim().startsWith("!"))) {
       const singleCmd = multilineBuffer[0];
       multilineBuffer = [];
-      processUserPrompt(singleCmd);
+      await processUserPrompt(singleCmd);
       return;
     }
 
@@ -4157,16 +3237,30 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
       if (rl.history && rl.history.length > 0) {
         rl.history[0] = fullText;
       }
-      processUserPrompt(fullText);
+      await processUserPrompt(fullText);
     } else {
       printPromptHeader();
       rl.prompt();
+    }
+  }
+
+  let lineQueue = Promise.resolve();
+  rl.on("line", (line) => {
+    const reportError = (err) => console.error(`Command failed: ${err.message}`);
+    if (!process.stdin.isTTY) {
+      lineQueue = lineQueue.then(() => handleLine(line)).catch(reportError);
+    } else if (!isExecuting) {
+      lineQueue = handleLine(line).catch(reportError);
     }
   });
 
   // Ctrl+C Handling
   let lastSigint = 0;
   rl.on("SIGINT", () => {
+    if (cancelConsoleQuestion) {
+      cancelConsoleQuestion();
+      return;
+    }
     if (activeChildProcess) {
       console.log(`\n${THEME.warning}⚠️ Terminating active child process...${THEME.reset}`);
       activeChildProcess.kill();
@@ -4177,7 +3271,6 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
     if (activeAbortController) {
       console.log(`\n${THEME.warning}⚠️ Cancelling LLM query...${THEME.reset}`);
       activeAbortController.abort();
-      activeAbortController = null;
       return;
     }
 
@@ -4216,23 +3309,25 @@ ${THEME.bold}Navigation & Inspection:${THEME.reset}
   });
 
   rl.on("close", () => {
-    saveCurrentSession();
-    console.log(`\n${THEME.dim}Session saved & closed.${THEME.reset}\n`);
-    process.exit(0);
+    if (process.stdin.isTTY) activeAbortController?.abort();
+    lineQueue.then(() => {
+      if (saveCurrentSession()) console.log(`\n${THEME.dim}Session closed.${THEME.reset}\n`);
+    });
   });
 }
-
-// Global exit handler to guarantee sessions are saved
-process.on("exit", () => {
-  saveCurrentSession();
-});
 
 // ─────────────────────────────────────────────────────────────
 // 12. Main Entrypoint
 // ─────────────────────────────────────────────────────────────
 async function main() {
   if (runDoctorFlag) {
-    await handleDoctorCommand();
+    if (!await handleDoctorCommand()) process.exitCode = 1;
+    return;
+  }
+
+  if (projectDirectoryFlag && !initProjectFlag && !fs.statSync(WORKING_DIR, { throwIfNoEntry: false })?.isDirectory()) {
+    console.error(`Project directory does not exist: ${WORKING_DIR}`);
+    process.exitCode = 1;
     return;
   }
 
@@ -4249,39 +3344,15 @@ async function main() {
   }
 
   if (initMemoryFlag) {
-    console.log(`\n${THEME.brand}● Analyzing project codebase to generate in-detail cortex.md in:${THEME.reset} ${THEME.bold}${WORKING_DIR}${THEME.reset}...\n`);
-    const analysis = analyzeProjectCodebase(WORKING_DIR);
-    const content = generateCortexMd(WORKING_DIR, analysis);
-    const cortexPath = path.join(WORKING_DIR, "cortex.md");
-    fs.writeFileSync(cortexPath, content, "utf8");
-    console.log(`${THEME.success}✔ Successfully analyzed ${analysis.totalFiles} files (${analysis.totalLines.toLocaleString()} LOC).${THEME.reset}`);
-    if (analysis.detectedFrameworks.length > 0) {
-      console.log(`  ${THEME.cyan}Stack:${THEME.reset}  ${analysis.detectedFrameworks.join(", ")}`);
-    }
-    if (analysis.routes.length > 0) {
-      console.log(`  ${THEME.cyan}Routes:${THEME.reset} ${analysis.routes.map((r) => r.route).join(", ")}`);
-    }
-    console.log(`\n${THEME.success}✔ Generated:${THEME.reset} ${cortexPath}\n`);
+    const created = await handleInitCommand(initForceFlag ? "--force" : "");
+    if (!created) process.exitCode = 1;
     return;
   }
 
   if (scanProjectFlag) {
-    console.log(`\n${THEME.brand}● Scanning and analyzing project files in:${THEME.reset} ${THEME.bold}${WORKING_DIR}${THEME.reset}...\n`);
-    const analysis = analyzeProjectCodebase(WORKING_DIR);
-    const md = generateInformationMd(WORKING_DIR, analysis);
-    const infoPath = path.join(WORKING_DIR, "information.md");
-    fs.writeFileSync(infoPath, md, "utf8");
-    console.log(`${THEME.success}✔ Successfully analyzed ${analysis.totalFiles} files (${analysis.totalLines.toLocaleString()} LOC).${THEME.reset}`);
-    if (analysis.detectedFrameworks.length > 0) {
-      console.log(`  ${THEME.cyan}Stack:${THEME.reset}  ${analysis.detectedFrameworks.join(", ")}`);
-    }
-    if (analysis.routes.length > 0) {
-      console.log(`  ${THEME.cyan}Routes:${THEME.reset} ${analysis.routes.map((r) => r.route).join(", ")}`);
-    }
-    console.log(`\n${THEME.success}✔ Generated:${THEME.reset} ${infoPath}\n`);
+    if (!scanProject()) process.exitCode = 1;
     return;
   }
-
   if (singleShotPrompt) {
     if (!API_KEY) {
       console.error(`\n${THEME.error}❌ Error: OPENAI_API_KEY environment variable is not set.${THEME.reset}`);
@@ -4289,18 +3360,9 @@ async function main() {
       return;
     }
 
-    // Auto-generate information.md if missing in WORKING_DIR
-    const infoPath = path.join(WORKING_DIR, "information.md");
-    if (!fs.existsSync(infoPath)) {
-      try {
-        const analysis = analyzeProjectCodebase(WORKING_DIR);
-        const md = generateInformationMd(WORKING_DIR, analysis);
-        fs.writeFileSync(infoPath, md, "utf8");
-        resetHistory();
-      } catch {}
-    }
-
-    if (RESUME_FLAG || RESUME_SESSION_ID) {
+    scanProject({ replace: false, quiet: true });
+    if (!NEW_SESSION_FLAG && (RESUME_FLAG || RESUME_SESSION_ID)) {
+      migrateLegacySessionsIfNeeded();
       const target = RESUME_SESSION_ID
         ? findSessionByNameOrId(RESUME_SESSION_ID, WORKING_DIR)
         : getLatestSession(WORKING_DIR);
@@ -4313,7 +3375,7 @@ async function main() {
     }
 
     console.log(`\n${THEME.brand}● Cortex CLI Task:${THEME.reset} ${THEME.bold}${singleShotPrompt}${THEME.reset}\n`);
-    await runAgentLoop(singleShotPrompt);
+    if (!await runAgentLoop(singleShotPrompt)) process.exitCode = 1;
     return;
   } else {
     await startREPL();
